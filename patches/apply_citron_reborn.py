@@ -47,6 +47,7 @@ STRINGS = "src/android/app/src/main/res/values/strings.xml"
 MENU = "src/android/app/src/main/res/menu/menu_in_game.xml"
 ONLINE = "src/android/app/src/main/java/dev/lemon/lemon_emu/online/OnlineSession.kt"
 LIBRARY = "src/android/app/src/main/java/dev/lemon/lemon_emu/ui/modern/ModernLibraryScreen.kt"
+VULKAN_DEVICE = "src/video_core/vulkan_common/vulkan_device.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -85,6 +86,39 @@ patch(SETTINGS, 'use_asynchronous_shaders{linkage, false, "use_asynchronous_shad
 patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
+
+# --- Version: v0.2-mali (workflow env still says 0.1; pin it here) -----------
+patch(GRADLE, "versionName = getGitVersion()",
+      'versionName = "0.2-mali"')
+
+# --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
+# Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
+# device in the first 3D cutscene, right after a storm of >=640 new pipelines
+# compiled by 2 workers in parallel. The base has a has_broken_parallel_
+# compiling flag (yuzu heritage) that is never set anywhere; set it for the
+# ARM proprietary driver so PipelineCache uses exactly 1 worker. This is a
+# code decision by driver, so it applies even with a saved config.ini from
+# v0.1 (installing over keeps the old settings; defaults alone would not).
+# Async shaders stay on: draws are skipped until their pipeline is ready
+# instead of stalling on the single worker.
+patch(VULKAN_DEVICE,
+      """    has_broken_compute =
+        CheckBrokenCompute(properties.driver.driverID, properties.properties.driverVersion) &&
+        !Settings::values.enable_compute_pipelines.GetValue();
+""",
+      """    has_broken_compute =
+        CheckBrokenCompute(properties.driver.driverID, properties.properties.driverVersion) &&
+        !Settings::values.enable_compute_pipelines.GetValue();
+
+    // Citron Reborn: the ARM Mali driver lost the device under parallel
+    // pipeline compilation in the first 3D scene of Pokemon Sword
+    // (Mali-G610). Serialize compilation to a single worker.
+    has_broken_parallel_compiling = driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
+    if (has_broken_parallel_compiling) {
+        LOG_WARNING(Render_Vulkan,
+                    "ARM Mali: serializing pipeline compilation (1 worker)");
+    }
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
