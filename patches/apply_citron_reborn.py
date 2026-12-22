@@ -48,6 +48,7 @@ MENU = "src/android/app/src/main/res/menu/menu_in_game.xml"
 ONLINE = "src/android/app/src/main/java/dev/lemon/lemon_emu/online/OnlineSession.kt"
 LIBRARY = "src/android/app/src/main/java/dev/lemon/lemon_emu/ui/modern/ModernLibraryScreen.kt"
 VULKAN_DEVICE = "src/video_core/vulkan_common/vulkan_device.cpp"
+VK_TEXTURE_CACHE = "src/video_core/renderer_vulkan/vk_texture_cache.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -87,9 +88,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.2-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.3-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.2-mali"')
+      'versionName = "0.3-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -118,6 +119,47 @@ patch(VULKAN_DEVICE,
         LOG_WARNING(Render_Vulkan,
                     "ARM Mali: serializing pipeline compilation (1 worker)");
     }
+""")
+
+# --- v0.3 fix: BCn->ASTC/EAC recompression off on ARM Mali ------------------
+# v0.2 test (Mali-G610): serializing pipeline compilation removed the
+# "Device loss" signature, but Pokemon Sword still crashed twice in the same
+# first 3D cutscene (Wooloo), which loads a new heavy texture set. Next
+# suspect, one at a time: the GPU compute passes that recompress BCn
+# textures to ASTC and BC4/BC5 to EAC. Disable both at the point of use for
+# the ARM proprietary driver, regardless of the saved bcn_astc_recompression
+# setting (installing over v0.2 keeps the old config; a default change alone
+# would not apply). Textures then take the plain BCn decode path that already
+# exists for devices without native BCn (bcn_decode_pass), at the cost of
+# more texture memory. Async shaders stay on; that is the next test if this
+# one still crashes.
+patch(VK_TEXTURE_CACHE,
+      """    VideoCore::Surface::SetBcnAstcRecompression(
+        !device.IsOptimalBcnSupported() && device.IsOptimalAstcSupported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
+""",
+      """    // Citron Reborn: BCn->ASTC/EAC recompression off on ARM Mali (see the
+    // v0.3 note in patches/apply_citron_reborn.py). One suspect at a time.
+    const bool citron_bcn_recompression_allowed =
+        device.GetDriverID() != VK_DRIVER_ID_ARM_PROPRIETARY;
+    if (!citron_bcn_recompression_allowed) {
+        LOG_WARNING(Render_Vulkan,
+                    "ARM Mali: BCn to ASTC/EAC recompression disabled");
+    }
+    VideoCore::Surface::SetBcnAstcRecompression(
+        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
+        device.IsOptimalAstcSupported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
+""")
+patch(VK_TEXTURE_CACHE,
+      """    VideoCore::Surface::SetBcnEacRecompression(
+        !device.IsOptimalBcnSupported() && device.IsOptimalEtc2Supported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
+""",
+      """    VideoCore::Surface::SetBcnEacRecompression(
+        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
+        device.IsOptimalEtc2Supported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
