@@ -25,17 +25,20 @@ def patch(relpath, old, new, count=1):
 
 
 def remove_menu_item(relpath, item_id):
+    # Hide, do not delete: Kotlin code still references R.id.<item_id>, so
+    # deleting the item breaks compilation (build #1 failure). visible=false
+    # keeps the id while removing it from the menu.
     p = ROOT / relpath
     text = p.read_text(encoding="utf-8")
     pattern = re.compile(
-        r"\n    <item\n        android:id=\"@\+id/" + item_id + r"\"[^>]*/>\n"
+        r"(    <item\n        android:id=\"@\+id/" + item_id + r"\")"
     )
-    new_text, n = pattern.subn("\n", text)
+    new_text, n = pattern.subn(r'\1\n        android:visible="false"', text)
     if n != 1:
-        failures.append(f"{relpath}: menu item {item_id} removed {n} times")
+        failures.append(f"{relpath}: menu item {item_id} hidden {n} times")
         return
     p.write_text(new_text, encoding="utf-8")
-    print(f"removed {item_id} from {relpath}")
+    print(f"hid {item_id} in {relpath}")
 
 
 GRADLE = "src/android/app/build.gradle.kts"
