@@ -49,6 +49,7 @@ ONLINE = "src/android/app/src/main/java/dev/lemon/lemon_emu/online/OnlineSession
 LIBRARY = "src/android/app/src/main/java/dev/lemon/lemon_emu/ui/modern/ModernLibraryScreen.kt"
 VULKAN_DEVICE = "src/video_core/vulkan_common/vulkan_device.cpp"
 VK_TEXTURE_CACHE = "src/video_core/renderer_vulkan/vk_texture_cache.cpp"
+VK_PIPELINE_CACHE = "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -80,9 +81,11 @@ patch(SETTINGS, "ScalingFilter::NearestNeighbor", "ScalingFilter::Bilinear")
 # Low GPU accuracy: what Speed mode uses; High is tuned for strong Adreno.
 patch(SETTINGS, "GpuAccuracy::High,\n                                                      \"gpu_accuracy\"",
       "GpuAccuracy::Low,\n                                                      \"gpu_accuracy\"")
-# Async shader building: less stutter while shaders compile on Mali.
-# v0.4: async shaders default stays OFF on Mali (Smash hang triage);
-# per-game profile can re-enable. Speed preset patched below too.
+# Async shader building stays OFF (v0.4, Emboar plan): it is a suspect in
+# the Smash hang on v0.3, and the point-of-use force below applies even
+# with a saved config. Default kept false to match.
+patch(SETTINGS, 'use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders"',
+      'use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders"')
 # Frame pacing targeted at 30 fps games (Pokemon Sword) instead of Auto/120.
 patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
@@ -121,34 +124,73 @@ patch(VULKAN_DEVICE,
     }
 """)
 
-# --- v0.4: BCn recompression back ON (respect setting/per-game profile) ----
-# v0.3 forced BCn->ASTC/EAC off on Mali for Pokemon Sword/Wooloo, but Smash
-# Ultimate then hung forever in "Criando shaders" (pipeline count 0, async
-# shaders/GPU off, BCn setting true yet forced off): uncompressed BCn decode
-# blows texture memory. v0.4 removes the silent override: the setting
-# (default true, per-game profile wins) decides. Pokemon can disable BCn in
-# its own profile if Wooloo regresses. Banner logs effective config.
+# --- v0.3/v0.4: BCn->ASTC/EAC recompression per game on ARM Mali ------------
+# v0.2 test (Mali-G610): Pokemon Sword crashed twice in the Wooloo cutscene;
+# v0.3 turned BCn recompression off on ARM Mali entirely. v0.4 (Emboar plan,
+# after Smash hung on v0.3): per game. Recompression ON for Super Smash
+# Bros. Ultimate (01006A800016E000), OFF for Pokemon Sword/Shield
+# (0100ABF008968000 / 01008DB008C2C000) and every other title on ARM Mali,
+# keeping the v0.3 behavior as the default. Decided at the point of use via
+# Settings::GetCurrentProgramID(), regardless of the saved setting
+# (installing over keeps the old config). Textures without recompression
+# take the plain BCn decode path (bcn_decode_pass), at more texture memory.
 patch(VK_TEXTURE_CACHE,
       """    VideoCore::Surface::SetBcnAstcRecompression(
         !device.IsOptimalBcnSupported() && device.IsOptimalAstcSupported() &&
         Settings::values.bcn_astc_recompression.GetValue());
 """,
-      """    LOG_WARNING(Render_Vulkan,
-                "Citron Reborn v0.4 banner: bcn_setting={} native_bcn={} astc={} "
-                "async_shaders={} async_gpu={}",
-                Settings::values.bcn_astc_recompression.GetValue(),
-                device.IsOptimalBcnSupported(), device.IsOptimalAstcSupported(),
-                Settings::values.use_asynchronous_shaders.GetValue(),
-                Settings::values.use_asynchronous_gpu_emulation.GetValue());
+      """    // Citron Reborn v0.4: BCn recompression per game on ARM Mali (see the
+    // v0.4 note in patches/apply_citron_reborn.py). Smash on, Pokemon off.
+    const u64 citron_program_id = Settings::GetCurrentProgramID();
+    const bool citron_is_smash = citron_program_id == 0x01006A800016E000ULL;
+    const bool citron_bcn_recompression_allowed =
+        device.GetDriverID() != VK_DRIVER_ID_ARM_PROPRIETARY || citron_is_smash;
+    LOG_WARNING(Render_Vulkan,
+                "Citron Reborn: program {:016X}, BCn recompression {} on this driver",
+                citron_program_id,
+                citron_bcn_recompression_allowed ? "allowed" : "disabled");
     VideoCore::Surface::SetBcnAstcRecompression(
-        !device.IsOptimalBcnSupported() && device.IsOptimalAstcSupported() &&
+        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
+        device.IsOptimalAstcSupported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
+""")
+patch(VK_TEXTURE_CACHE,
+      """    VideoCore::Surface::SetBcnEacRecompression(
+        !device.IsOptimalBcnSupported() && device.IsOptimalEtc2Supported() &&
+        Settings::values.bcn_astc_recompression.GetValue());
+""",
+      """    VideoCore::Surface::SetBcnEacRecompression(
+        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
+        device.IsOptimalEtc2Supported() &&
         Settings::values.bcn_astc_recompression.GetValue());
 """)
 
-# Speed preset must not re-enable async shaders
-patch("src/android/app/src/main/java/dev/lemon/lemon_emu/utils/PerformancePresets.kt",
-      "bool(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS, true)",
-      "bool(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS, false)")
+# --- v0.4: async shaders off + pipeline counter in the log ------------------
+# Emboar plan: async stays off (suspect in the Smash hang), pipeline workers
+# stay at the serialized minimum from v0.2 (1 worker on ARM Mali; "pipeline
+# em 0" = no extra parallel workers, never literally zero, which would
+# deadlock), and a counter logs every 128 graphics pipelines created so the
+# next device log shows exactly how far compilation got before a hang.
+patch(VK_PIPELINE_CACHE,
+      "      use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},",
+      """      // Citron Reborn v0.4: async shaders forced off (see patch notes).
+      use_asynchronous_shaders{false},""")
+patch(VK_PIPELINE_CACHE,
+      """    bool build_in_parallel) try {
+    auto hash = key.Hash();
+""",
+      """    bool build_in_parallel) try {
+    auto hash = key.Hash();
+    // Citron Reborn v0.4: pipeline counter for hang diagnosis.
+    static std::atomic<u64> citron_pipeline_count{0};
+    const u64 citron_count = ++citron_pipeline_count;
+    if (citron_count % 128 == 0) {
+        LOG_WARNING(Render_Vulkan, "Citron Reborn: {} graphics pipelines created",
+                    citron_count);
+    }
+""")
+patch(VK_PIPELINE_CACHE, "#include <algorithm>\n",
+      "#include <algorithm>\n#include <atomic>\n")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
