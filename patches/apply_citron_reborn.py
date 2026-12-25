@@ -223,51 +223,11 @@ patch("src/core/core.cpp",
       "        auto const is_async_gpu = Settings::values.use_asynchronous_gpu_emulation.GetValue();",
       "        auto const is_async_gpu = false; // Citron Reborn v0.5: async GPU forced off")
 
-# Diagnostic state shared with the Android overlay via JNI.
-patch(SHADER_NOTIFY, "#include <atomic>\n#include <chrono>\n",
-      "#include <atomic>\n#include <chrono>\n#include <mutex>\n#include <string>\n")
-patch(SHADER_NOTIFY, """    void MarkShaderBuilding() noexcept {
-        ++num_building;
-    }
-""",
-      """    void MarkShaderBuilding() noexcept {
-        ++num_building;
-    }
-
-    [[nodiscard]] int CompleteCount() const noexcept {
-        return num_complete.load(std::memory_order::relaxed);
-    }
-    [[nodiscard]] int BuildingCount() const noexcept {
-        return num_building.load(std::memory_order::relaxed);
-    }
-
-    // Citron Reborn v0.5: free-form diagnostic line for the stats overlay.
-    static void SetCitronDiag(std::string text) {
-        std::scoped_lock lock{CitronDiagMutex()};
-        CitronDiagStorage() = std::move(text);
-    }
-    static std::string CitronDiag() {
-        std::scoped_lock lock{CitronDiagMutex()};
-        return CitronDiagStorage();
-    }
-
-private:
-    static std::mutex& CitronDiagMutex() {
-        static std::mutex mutex;
-        return mutex;
-    }
-    static std::string& CitronDiagStorage() {
-        static std::string text{"Citron v0.5 diag: aguardando pipeline"};
-        return text;
-    }
-
-public:
-""")
-
-# Watchdog + before/after logs around vkCreateGraphicsPipelines.
+# Before/after logs around vkCreateGraphicsPipelines (watchdog thread and
+# on-screen diag removed after build 8/9 compile failure; bisecting).
 patch(VK_GRAPHICS_PIPELINE, "#include <algorithm>\n#include <cstring>\n",
       "#include <algorithm>\n#include <atomic>\n#include <chrono>\n#include <cstring>\n"
-      "#include <memory>\n#include <thread>\n")
+      "")
 patch(VK_GRAPHICS_PIPELINE, "    pipeline = device.GetLogical().CreateGraphicsPipeline({",
       """    // Citron Reborn v0.5: fence the driver call suspected of deadlocking
     // on Mali. Log before/after, watchdog names the stuck call, and the
@@ -276,44 +236,15 @@ patch(VK_GRAPHICS_PIPELINE, "    pipeline = device.GetLogical().CreateGraphicsPi
     static std::atomic<u64> citron_vk_done{0};
     const u64 citron_seq = ++citron_vk_started;
     const auto citron_t0 = std::chrono::steady_clock::now();
-    auto citron_finished = std::make_shared<std::atomic<bool>>(false);
     LOG_WARNING(Render_Vulkan,
                 "Citron v0.5: vkCreateGraphicsPipelines START #{} hash={:016X} "
                 "stages={} done={}",
                 citron_seq, key.Hash(), shader_stages.size(), citron_vk_done.load());
-    VideoCore::ShaderNotify::SetCitronDiag(
-        fmt::format("Citron v0.5 | pipelines prontos {} construindo #{} fila {} | "
-                    "hash {:016X} | estagio vkCreateGraphicsPipelines | BCn on "
-                    "async off workers 1 | GPU {} driver {}",
-                    citron_vk_done.load(), citron_seq,
-                    citron_vk_started.load() - citron_vk_done.load(), key.Hash(),
-                    device.GetModelName(), device.GetDriverName()));
-    std::thread([citron_finished, citron_seq, hash = key.Hash(), citron_t0] {
-        for (const int wait_s : {5, 10, 15, 30, 60}) {
-            std::this_thread::sleep_for(std::chrono::seconds(wait_s == 5 ? 5 : wait_s - (wait_s == 10 ? 5 : wait_s == 15 ? 10 : wait_s == 30 ? 15 : 30)));
-            if (citron_finished->load()) {
-                return;
-            }
-            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                                     std::chrono::steady_clock::now() - citron_t0)
-                                     .count();
-            LOG_CRITICAL(Render_Vulkan,
-                         "Citron v0.5 WATCHDOG: sem progresso ha {}s, preso em "
-                         "vkCreateGraphicsPipelines #{} hash={:016X}",
-                         elapsed, citron_seq, hash);
-            VideoCore::ShaderNotify::SetCitronDiag(
-                fmt::format("Citron v0.5 SEM PROGRESSO {}s | preso em "
-                            "vkCreateGraphicsPipelines #{} hash {:016X} | "
-                            "BCn on async off workers 1",
-                            elapsed, citron_seq, hash));
-        }
-    }).detach();
     pipeline = device.GetLogical().CreateGraphicsPipeline({""")
 patch(VK_GRAPHICS_PIPELINE, """    }, *pipeline_cache);
 
     // Log graphics pipeline creation""",
       """    }, *pipeline_cache);
-    citron_finished->store(true);
     ++citron_vk_done;
     {
         const auto citron_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -323,30 +254,9 @@ patch(VK_GRAPHICS_PIPELINE, """    }, *pipeline_cache);
                     "Citron v0.5: vkCreateGraphicsPipelines DONE #{} hash={:016X} "
                     "em {}ms (done={})",
                     citron_seq, key.Hash(), citron_ms, citron_vk_done.load());
-        VideoCore::ShaderNotify::SetCitronDiag(
-            fmt::format("Citron v0.5 | pipelines prontos {} construindo {} fila {} | "
-                        "ultimo hash {:016X} {}ms | estagio ok | BCn on async off "
-                        "workers 1 | GPU {} driver {}",
-                        citron_vk_done.load(), citron_seq,
-                        citron_vk_started.load() - citron_vk_done.load(), key.Hash(),
-                        citron_ms, device.GetModelName(), device.GetDriverName()));
     }
 
     // Log graphics pipeline creation""")
-
-# JNI + Kotlin + overlay line (always shown, updated with the stats poll).
-patch(NATIVE_CPP, "jstring Java_dev_lemon_lemon_1emu_NativeLibrary_getCpuBackend",
-      """jstring Java_dev_lemon_lemon_1emu_NativeLibrary_getCitronDiag(JNIEnv* env, jclass clazz) {
-    return Common::Android::ToJString(env, VideoCore::ShaderNotify::CitronDiag());
-}
-
-jstring Java_dev_lemon_lemon_1emu_NativeLibrary_getCpuBackend""")
-patch(NATIVE_KT, "    external fun getShadersBuilding(): Int",
-      "    external fun getShadersBuilding(): Int\n    external fun getCitronDiag(): String")
-patch(EMULATION_KT, "                    binding.showStatsOverlayText.text = sb.toString()",
-      """                    if (sb.isNotEmpty()) sb.append("\n")
-                    sb.append(NativeLibrary.getCitronDiag())
-                    binding.showStatsOverlayText.text = sb.toString()""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
