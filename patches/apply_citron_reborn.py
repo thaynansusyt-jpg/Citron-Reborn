@@ -75,6 +75,9 @@ VK_MASTER_SEMAPHORE = "src/video_core/renderer_vulkan/vk_master_semaphore.cpp"
 VK_FENCE_MANAGER = "src/video_core/renderer_vulkan/vk_fence_manager.cpp"
 GPU_CPP = "src/video_core/gpu.cpp"
 PULLER = "src/video_core/engines/puller.cpp"
+APPLET_MANAGER = "src/core/hle/service/am/applet_manager.cpp"
+ACC_CPP = "src/core/hle/service/acc/acc.cpp"
+APP_FUNCTIONS = "src/core/hle/service/am/service/application_functions.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -1077,6 +1080,53 @@ patch(PULLER,
                 syncpoints.GetGuestSyncpointValue(regs.fence_action.syncpoint_id));
             dma_pusher.rasterizer->ReleaseFences();
         }
+""")
+
+
+# Applet/service waits (Emboar adjustment, Thaynan Mii hypothesis): the v0.6
+# log has NO Mii/applet launch call near the end (only mii_edit_applet_mode
+# config lines, an ACC InitializeApplicationInfoBase warning at 13.674s
+# followed by AM PopLaunchParameter, SET and HID SetPollingMode, then
+# silence) -- the Mii hypothesis dies with that evidence unless a launch
+# appears. Still, name applet/service entry+exit so any unreturned call
+# shows in the v0.7 log next to the sync waits.
+patch(APPLET_MANAGER, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(APPLET_MANAGER,
+      """    applet->program_id = params.program_id;
+    applet->applet_id = params.applet_id;
+""",
+      """    applet->program_id = params.program_id;
+    applet->applet_id = params.applet_id;
+    // Citron Reborn v0.7: name every applet launch (incl. MiiEdit).
+    Citron::Diag::NoteSyncPending("applet-launch", static_cast<u64>(params.applet_id),
+                                  params.program_id, 0);
+    if (Citron::Diag::SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan, "Citron diag applet launch applet_id={} program_id={:#x}",
+                    static_cast<u64>(params.applet_id), params.program_id);
+    }
+""")
+patch(ACC_CPP, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(ACC_CPP,
+      """Result Module::Interface::InitializeApplicationInfoBase() {
+    if (application_info) {
+""",
+      """Result Module::Interface::InitializeApplicationInfoBase() {
+    // Citron Reborn v0.7: account service entry/exit naming.
+    Citron::Diag::NoteSyncPending("acc-initialize-application-info", 0, 0, 0);
+    if (application_info) {
+""")
+patch(APP_FUNCTIONS, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(APP_FUNCTIONS,
+      """Result IApplicationFunctions::EnsureSaveData(Out<u64> out_size, Common::UUID user_id) {
+    LOG_INFO(Service_AM, "called, uid={}", user_id.FormattedString());
+""",
+      """Result IApplicationFunctions::EnsureSaveData(Out<u64> out_size, Common::UUID user_id) {
+    LOG_INFO(Service_AM, "called, uid={}", user_id.FormattedString());
+    // Citron Reborn v0.7: save-data service entry naming.
+    Citron::Diag::NoteSyncPending("am-ensure-save-data", m_applet->program_id, 0, 0);
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
