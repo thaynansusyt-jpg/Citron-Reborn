@@ -24,6 +24,16 @@ def patch(relpath, old, new, count=1):
     print(f"patched {relpath}")
 
 
+def write_new_file(relpath, content):
+    p = ROOT / relpath
+    if p.exists():
+        failures.append(f"{relpath}: already exists, refusing to overwrite")
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    print(f"created {relpath}")
+
+
 def remove_menu_item(relpath, item_id):
     # Hide, do not delete: Kotlin code still references R.id.<item_id>, so
     # deleting the item breaks compilation (build #1 failure). visible=false
@@ -50,6 +60,14 @@ LIBRARY = "src/android/app/src/main/java/dev/lemon/lemon_emu/ui/modern/ModernLib
 VULKAN_DEVICE = "src/video_core/vulkan_common/vulkan_device.cpp"
 VK_TEXTURE_CACHE = "src/video_core/renderer_vulkan/vk_texture_cache.cpp"
 VK_PIPELINE_CACHE = "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
+VK_SWAPCHAIN = "src/video_core/renderer_vulkan/vk_swapchain.cpp"
+VK_PRESENT_MANAGER = "src/video_core/renderer_vulkan/vk_present_manager.cpp"
+VK_SCHEDULER = "src/video_core/renderer_vulkan/vk_scheduler.cpp"
+NVHOST_GPU = "src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp"
+EMULATION_FRAGMENT = (
+    "src/android/app/src/main/java/dev/lemon/lemon_emu/fragments/EmulationFragment.kt"
+)
+CITRON_DIAG = "src/common/citron_diag.h"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -91,9 +109,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.5-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.6-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.5-mali"')
+      'versionName = "0.6-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -204,6 +222,455 @@ patch(VK_PIPELINE_CACHE,
       """      // Citron Reborn v0.5: low cap of 2 pipeline workers on ARM Mali
       // (relaxing the v0.2 single-worker serialization, see patch notes).
       workers(device.HasBrokenParallelShaderCompiling() ? 2ULL : GetTotalPipelineWorkers(),""")
+
+# --- v0.6: watchdog + on-screen diagnosis (Smash hang before pipeline 1) ----
+# v0.5 device log (Thaynan, SSB Ultimate): 2 workers active, BCn allowed for
+# Smash, async off, but Total Pipeline Count 0 and no graphics pipeline was
+# ever created; last useful lines were NVDRV init, then ~40s of silence.
+# Serialisation and BCn are dead as suspects at this point. v0.6 changes no
+# behaviour (workers stay 2, BCn per game, async off): it only names where
+# execution stops. A header-only stage tracker + watchdog thread logs
+# BEGIN/END of the candidate calls (NVDRV GPFIFO submit, scheduler queue
+# submit, swapchain acquire/present, present-manager copy, pipeline-cache
+# disk load), a heartbeat every 10s while no frame has presented, and
+# WATCHDOG lines at 30s/60s naming the stuck stage. The loading screen
+# shows elapsed time, shader progress/queue and the effective values, so a
+# photo of the screen plus the log identifies the stuck call. Success for
+# v0.6 is naming the stuck call, even if Smash still does not open.
+write_new_file(CITRON_DIAG, '''// SPDX-License-Identifier: GPL-3.0-or-later
+// Citron Reborn v0.6 diagnostic stage tracker + watchdog (header-only).
+// Behaviour-neutral: it only records which candidate call is in flight so
+// the device log names where the Smash hang stops (before pipeline 1).
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "common/common_types.h"
+#include "common/logging.h"
+
+namespace Citron::Diag {
+
+inline std::int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline std::atomic<const char*>& StageRef() {
+    static std::atomic<const char*> stage{"boot"};
+    return stage;
+}
+inline std::atomic<const char*>& LastCompletedRef() {
+    static std::atomic<const char*> last{"none"};
+    return last;
+}
+inline std::atomic<std::int64_t>& StageStartMsRef() {
+    static std::atomic<std::int64_t> start{NowMs()};
+    return start;
+}
+inline std::atomic<std::uint64_t>& PipelinesCreatedRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& SubmissionsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& QueueSubmitsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& AcquiresRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& FramesPresentedRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+
+inline void SetStage(const char* stage) {
+    StageRef().store(stage, std::memory_order_relaxed);
+    StageStartMsRef().store(NowMs(), std::memory_order_relaxed);
+}
+
+inline void Begin(const char* stage) {
+    SetStage(stage);
+    LOG_WARNING(Render_Vulkan, "Citron diag: BEGIN {}", stage);
+}
+
+inline void End(const char* stage) {
+    const std::int64_t age_ms = NowMs() - StageStartMsRef().load(std::memory_order_relaxed);
+    LastCompletedRef().store(stage, std::memory_order_relaxed);
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag: END {} age_ms={} pipelines={} gpfifo_submits={} "
+                "queue_submits={} acquires={} frames={}",
+                stage, age_ms, PipelinesCreatedRef().load(std::memory_order_relaxed),
+                SubmissionsRef().load(std::memory_order_relaxed),
+                QueueSubmitsRef().load(std::memory_order_relaxed),
+                AcquiresRef().load(std::memory_order_relaxed),
+                FramesPresentedRef().load(std::memory_order_relaxed));
+    SetStage("idle");
+}
+
+inline void StartWatchdog() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    std::thread([] {
+        std::int64_t reported_30_start = -1;
+        std::int64_t reported_60_start = -1;
+        for (std::uint64_t tick = 1;; ++tick) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            const char* stage = StageRef().load(std::memory_order_relaxed);
+            const std::int64_t start = StageStartMsRef().load(std::memory_order_relaxed);
+            const std::int64_t age_ms = NowMs() - start;
+            const std::uint64_t frames =
+                FramesPresentedRef().load(std::memory_order_relaxed);
+            if (age_ms >= 30000 && reported_30_start != start) {
+                reported_30_start = start;
+                LOG_ERROR(Render_Vulkan,
+                          "Citron diag WATCHDOG 30s: stuck in stage={} age_ms={} "
+                          "last_completed={} pipelines={} gpfifo_submits={} "
+                          "queue_submits={} acquires={} frames={}",
+                          stage, age_ms,
+                          LastCompletedRef().load(std::memory_order_relaxed),
+                          PipelinesCreatedRef().load(std::memory_order_relaxed),
+                          SubmissionsRef().load(std::memory_order_relaxed),
+                          QueueSubmitsRef().load(std::memory_order_relaxed),
+                          AcquiresRef().load(std::memory_order_relaxed), frames);
+            }
+            if (age_ms >= 60000 && reported_60_start != start) {
+                reported_60_start = start;
+                LOG_ERROR(Render_Vulkan,
+                          "Citron diag WATCHDOG 60s: stuck in stage={} age_ms={} "
+                          "last_completed={} pipelines={} gpfifo_submits={} "
+                          "queue_submits={} acquires={} frames={}",
+                          stage, age_ms,
+                          LastCompletedRef().load(std::memory_order_relaxed),
+                          PipelinesCreatedRef().load(std::memory_order_relaxed),
+                          SubmissionsRef().load(std::memory_order_relaxed),
+                          QueueSubmitsRef().load(std::memory_order_relaxed),
+                          AcquiresRef().load(std::memory_order_relaxed), frames);
+            }
+            if (tick % 2 == 0 && (frames == 0 || age_ms >= 10000)) {
+                LOG_WARNING(Render_Vulkan,
+                            "Citron diag heartbeat: stage={} age_ms={} "
+                            "last_completed={} pipelines={} gpfifo_submits={} "
+                            "queue_submits={} acquires={} frames={}",
+                            stage, age_ms,
+                            LastCompletedRef().load(std::memory_order_relaxed),
+                            PipelinesCreatedRef().load(std::memory_order_relaxed),
+                            SubmissionsRef().load(std::memory_order_relaxed),
+                            QueueSubmitsRef().load(std::memory_order_relaxed),
+                            AcquiresRef().load(std::memory_order_relaxed), frames);
+            }
+        }
+    }).detach();
+}
+
+} // namespace Citron::Diag
+''')
+
+# GPU identity + effective async values + watchdog start (device creation).
+patch(VULKAN_DEVICE, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/settings.h"\n')
+patch(VULKAN_DEVICE,
+      "    const VkDriverId driver_id = properties.driver.driverID;\n",
+      """    const VkDriverId driver_id = properties.driver.driverID;
+
+    // Citron Reborn v0.6: name the GPU/driver and the effective async
+    // values in the log, and start the hang watchdog (see patch notes).
+    Citron::Diag::StartWatchdog();
+    Citron::Diag::Begin("vulkan-device-init");
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag GPU: name={} vendor={:#x} device={:#x} driver_id={} "
+                "driver_version={:#x} api={}.{}.{} async_gpu_setting={} "
+                "async_shaders_setting={} async_shaders_effective=false "
+                "async_presentation_setting={} workers_mali=2",
+                properties.properties.deviceName, properties.properties.vendorID,
+                properties.properties.deviceID, static_cast<int>(driver_id),
+                properties.properties.driverVersion,
+                VK_VERSION_MAJOR(properties.properties.apiVersion),
+                VK_VERSION_MINOR(properties.properties.apiVersion),
+                VK_VERSION_PATCH(properties.properties.apiVersion),
+                Settings::values.use_asynchronous_gpu_emulation.GetValue(),
+                Settings::values.use_asynchronous_shaders.GetValue(),
+                Settings::values.async_presentation.GetValue());
+""")
+
+# Pipeline cache: shared counter + disk-load begin/end.
+patch(VK_PIPELINE_CACHE, '#include "common/alignment.h"\n',
+      '#include "common/alignment.h"\n#include "common/citron_diag.h"\n')
+patch(VK_PIPELINE_CACHE,
+      """    // Citron Reborn v0.4: pipeline counter for hang diagnosis.
+    static std::atomic<u64> citron_pipeline_count{0};
+    const u64 citron_count = ++citron_pipeline_count;
+""",
+      """    // Citron Reborn v0.4/v0.6: pipeline counter for hang diagnosis,
+    // shared with the watchdog heartbeat.
+    const u64 citron_count = ++Citron::Diag::PipelinesCreatedRef();
+    if (citron_count == 1) {
+        LOG_WARNING(Render_Vulkan, "Citron diag: FIRST graphics pipeline created");
+    }
+""")
+patch(VK_PIPELINE_CACHE,
+      """void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
+                                      const VideoCore::DiskResourceLoadCallback& callback) {
+    if (title_id == 0) {
+        return;
+    }
+""",
+      """void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
+                                      const VideoCore::DiskResourceLoadCallback& callback) {
+    // Citron Reborn v0.6: name this stage for the watchdog.
+    Citron::Diag::Begin("pipeline-cache-load-disk");
+    if (title_id == 0) {
+        Citron::Diag::End("pipeline-cache-load-disk");
+        return;
+    }
+""")
+patch(VK_PIPELINE_CACHE,
+      """    if (state.statistics) {
+        state.statistics->Report();
+    }
+}
+""",
+      """    if (state.statistics) {
+        state.statistics->Report();
+    }
+    Citron::Diag::End("pipeline-cache-load-disk");
+}
+""")
+
+# Swapchain acquire/present: first-call naming, counters after that.
+patch(VK_SWAPCHAIN, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(VK_SWAPCHAIN,
+      """bool Swapchain::AcquireNextImage() {
+    const VkResult result = device.GetLogical().AcquireNextImageKHR(
+""",
+      """bool Swapchain::AcquireNextImage() {
+    // Citron Reborn v0.6: name the acquire wait for the watchdog.
+    if (++Citron::Diag::AcquiresRef() == 1) {
+        Citron::Diag::Begin("swapchain-acquire-next-image-first");
+    } else {
+        Citron::Diag::SetStage("swapchain-acquire-next-image");
+    }
+    const VkResult result = device.GetLogical().AcquireNextImageKHR(
+""")
+patch(VK_SWAPCHAIN,
+      """    resource_ticks[image_index] = scheduler.CurrentTick();
+
+    return is_suboptimal || is_outdated;
+}
+""",
+      """    resource_ticks[image_index] = scheduler.CurrentTick();
+
+    if (Citron::Diag::AcquiresRef().load(std::memory_order_relaxed) == 1) {
+        Citron::Diag::End("swapchain-acquire-next-image-first");
+    } else {
+        Citron::Diag::SetStage("idle");
+    }
+    return is_suboptimal || is_outdated;
+}
+""")
+patch(VK_SWAPCHAIN,
+      """void Swapchain::Present(VkSemaphore render_semaphore) {
+    const auto present_queue{device.GetPresentQueue()};
+""",
+      """void Swapchain::Present(VkSemaphore render_semaphore) {
+    // Citron Reborn v0.6: name the present call for the watchdog.
+    if (Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed) == 0) {
+        Citron::Diag::Begin("swapchain-present-first");
+    } else {
+        Citron::Diag::SetStage("swapchain-present");
+    }
+    const auto present_queue{device.GetPresentQueue()};
+""")
+patch(VK_SWAPCHAIN,
+      """    ++frame_index;
+    if (frame_index >= image_count) {
+        frame_index = 0;
+    }
+}
+""",
+      """    ++frame_index;
+    if (frame_index >= image_count) {
+        frame_index = 0;
+    }
+    if (++Citron::Diag::FramesPresentedRef() == 1) {
+        Citron::Diag::End("swapchain-present-first");
+    } else {
+        Citron::Diag::SetStage("idle");
+    }
+}
+""")
+
+# Present manager: effective async presentation + copy stage.
+patch(VK_PRESENT_MANAGER, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(VK_PRESENT_MANAGER,
+      """    , use_present_thread{Settings::values.async_presentation.GetValue()}
+{
+    SetImageCount();
+""",
+      """    , use_present_thread{Settings::values.async_presentation.GetValue()}
+{
+    // Citron Reborn v0.6: effective presentation mode in the log.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag: async_presentation_effective={} use_present_thread={}",
+                Settings::values.async_presentation.GetValue(), use_present_thread);
+    Citron::Diag::Begin("present-manager-init");
+    SetImageCount();
+""")
+patch(VK_PRESENT_MANAGER,
+      """void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+
+    // If the size of the incoming frames has changed, recreate the swapchain
+""",
+      """void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+    // Citron Reborn v0.6: name the copy/present stage for the watchdog.
+    if (Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed) == 0) {
+        Citron::Diag::Begin("present-copy-to-swapchain-first");
+    } else {
+        Citron::Diag::SetStage("present-copy-to-swapchain");
+    }
+
+    // If the size of the incoming frames has changed, recreate the swapchain
+""")
+patch(VK_PRESENT_MANAGER,
+      """    // Present
+    swapchain.Present(render_semaphore);
+}
+""",
+      """    // Present
+    swapchain.Present(render_semaphore);
+    if (Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed) <= 1) {
+        Citron::Diag::End("present-copy-to-swapchain-first");
+    } else {
+        Citron::Diag::SetStage("idle");
+    }
+}
+""")
+
+# Scheduler: worker execution + first queue submit.
+patch(VK_SCHEDULER, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(VK_SCHEDULER,
+      """            const bool has_submit = work->HasSubmit();
+            work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+""",
+      """            const bool has_submit = work->HasSubmit();
+            // Citron Reborn v0.6: name worker execution for the watchdog.
+            if (Citron::Diag::QueueSubmitsRef().load(std::memory_order_relaxed) == 0) {
+                Citron::Diag::Begin("scheduler-worker-execute-first");
+            } else {
+                Citron::Diag::SetStage("scheduler-worker-execute");
+            }
+            work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+            if (Citron::Diag::QueueSubmitsRef().load(std::memory_order_relaxed) == 0) {
+                Citron::Diag::End("scheduler-worker-execute-first");
+            } else {
+                Citron::Diag::SetStage("idle");
+            }
+""")
+patch(VK_SCHEDULER,
+      """        std::scoped_lock lock{submit_mutex};
+        switch (const VkResult result = master_semaphore->SubmitQueue(
+""",
+      """        std::scoped_lock lock{submit_mutex};
+        // Citron Reborn v0.6: name the first queue submission.
+        if (++Citron::Diag::QueueSubmitsRef() == 1) {
+            Citron::Diag::Begin("scheduler-queue-submit-first");
+        } else {
+            Citron::Diag::SetStage("scheduler-queue-submit");
+        }
+        switch (const VkResult result = master_semaphore->SubmitQueue(
+""")
+
+# NVDRV: first GPFIFO submission (guest -> GPU) naming.
+patch(NVHOST_GPU, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(NVHOST_GPU,
+      """NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries) {
+    LOG_TRACE(Service_NVDRV, "called, gpfifo={:X}, num_entries={:X}, flags={:X}", params.address,
+              params.num_entries, params.flags.raw);
+""",
+      """NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries) {
+    // Citron Reborn v0.6: name the guest GPU submission for the watchdog.
+    if (++Citron::Diag::SubmissionsRef() == 1) {
+        Citron::Diag::Begin("nvdrv-submit-gpfifo-first");
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag: FIRST NVDRV GPFIFO submit num_entries={} flags={:#x}",
+                    params.num_entries, params.flags.raw);
+    } else {
+        Citron::Diag::SetStage("nvdrv-submit-gpfifo");
+    }
+    LOG_TRACE(Service_NVDRV, "called, gpfifo={:X}, num_entries={:X}, flags={:X}", params.address,
+              params.num_entries, params.flags.raw);
+""")
+patch(NVHOST_GPU,
+      """    flags.raw = 0;
+
+    return NvResult::Success;
+}
+""",
+      """    flags.raw = 0;
+
+    if (Citron::Diag::SubmissionsRef().load(std::memory_order_relaxed) == 1) {
+        Citron::Diag::End("nvdrv-submit-gpfifo-first");
+    } else {
+        Citron::Diag::SetStage("idle");
+    }
+    return NvResult::Success;
+}
+""")
+
+# Loading-screen diagnosis (Kotlin): elapsed, shader progress/queue and the
+# effective values, refreshed every second while the loading card is up, so
+# a photo of the screen carries the diagnosis. No new JNI.
+patch(EMULATION_FRAGMENT,
+      """        binding.loadingTitle.isSelected = true
+        binding.loadingText.isSelected = true
+""",
+      """        binding.loadingTitle.isSelected = true
+        binding.loadingText.isSelected = true
+        // Citron Reborn v0.6: on-screen diagnosis while loading. Shows
+        // elapsed time, shader progress/queue and the effective values so
+        // a photo of this screen plus the log names where it is stuck.
+        val citronDiagStart = SystemClock.elapsedRealtime()
+        val citronDiagRunnable = object : Runnable {
+            override fun run() {
+                val b = _binding ?: return
+                // Keep ticking even if the card is not up yet; only write
+                // while it is visible and emulation is not stopping.
+                if (b.loadingIndicator.visibility == View.VISIBLE &&
+                    !emulationViewModel.isEmulationStopping.value
+                ) {
+                val elapsedSec = (SystemClock.elapsedRealtime() - citronDiagStart) / 1000
+                val building = try {
+                    NativeLibrary.getShadersBuilding()
+                } catch (e: Exception) {
+                    -1
+                }
+                val progress = emulationViewModel.shaderProgress.value
+                val total = emulationViewModel.totalShaders.value
+                val stage = emulationViewModel.shaderMessage.value
+                b.loadingText.text =
+                    "Citron diag v0.6 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                        " | fila $building | etapa: $stage" +
+                        " | workers=2 BCn=Smash-on async=off"
+                }
+                handler.postDelayed(this, 1000)
+            }
+        }
+        handler.postDelayed(citronDiagRunnable, 1000)
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
