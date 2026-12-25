@@ -81,6 +81,12 @@ APP_FUNCTIONS = "src/core/hle/service/am/service/application_functions.cpp"
 SVC_SYNC = "src/core/hle/kernel/svc/svc_synchronization.cpp"
 VSYNC_MANAGER = "src/core/hle/service/vi/vsync_manager.cpp"
 BQ_PRODUCER = "src/core/hle/service/nvnflinger/buffer_queue_producer.cpp"
+LIFECYCLE_MANAGER = "src/core/hle/service/am/lifecycle_manager.cpp"
+COMMON_STATE_GETTER = "src/core/hle/service/am/service/common_state_getter.cpp"
+SELF_CONTROLLER = "src/core/hle/service/am/service/self_controller.cpp"
+APPLET_CPP = "src/core/hle/service/am/applet.cpp"
+SVC_EVENT = "src/core/hle/kernel/svc/svc_event.cpp"
+K_READABLE_EVENT = "src/core/hle/kernel/k_readable_event.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -122,9 +128,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.8-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.9-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.8-mali"')
+      'versionName = "0.9-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -259,7 +265,9 @@ write_new_file(CITRON_DIAG, '''// SPDX-License-Identifier: GPL-3.0-or-later
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -385,6 +393,62 @@ inline std::atomic<std::uint64_t>& GuestWaitsRef() {
     static std::atomic<std::uint64_t> value{0};
     return value;
 }
+// --- v0.9: event-owner registry -------------------------------------------
+// v0.8 named the wait (thread 80, handle 0x381fa, infinite, from 16.059s
+// right after AM focus calls) but not whose event it is. v0.9 registers
+// every AM-owned readable event by object pointer (name + program/applet)
+// when it is created/handed to the guest, so the wait resolution line and
+// the Signal/Clear transition lines can name the owner and who should
+// have signaled. Guest-created events register too. No signal is forced.
+struct EventOwner {
+    const char* name{"unregistered"};
+    std::uint64_t program_id{0};
+    std::uint64_t applet_id{0};
+};
+inline std::mutex& EventOwnersMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+inline std::unordered_map<std::uintptr_t, EventOwner>& EventOwners() {
+    static std::unordered_map<std::uintptr_t, EventOwner> owners;
+    return owners;
+}
+inline void NoteEventOwner(const void* readable_event, const char* name,
+                           std::uint64_t program_id, std::uint64_t applet_id) {
+    if (readable_event == nullptr) {
+        return;
+    }
+    const auto ptr = reinterpret_cast<std::uintptr_t>(readable_event);
+    {
+        std::lock_guard lock{EventOwnersMutex()};
+        EventOwners()[ptr] = EventOwner{name, program_id, applet_id};
+    }
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag EVENT OWNER ptr={:#x} name={} program_id={:#x} applet_id={}",
+                ptr, name, program_id, applet_id);
+}
+inline EventOwner LookupEventOwner(const void* readable_event) {
+    if (readable_event == nullptr) {
+        return EventOwner{};
+    }
+    const auto ptr = reinterpret_cast<std::uintptr_t>(readable_event);
+    std::lock_guard lock{EventOwnersMutex()};
+    const auto it = EventOwners().find(ptr);
+    return it == EventOwners().end() ? EventOwner{} : it->second;
+}
+inline std::atomic<std::uint64_t>& EventTransitionBudgetRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+// AM-owned transitions always log (few, decisive); everything else is
+// capped so a 60 Hz vsync event cannot flood the log.
+inline bool EventTransitionLogAllowed(const char* owner_name) {
+    if (owner_name != nullptr && owner_name[0] == 'a' && owner_name[1] == 'm' &&
+        owner_name[2] == '-') {
+        return true;
+    }
+    return ++EventTransitionBudgetRef() <= 512;
+}
 struct GuestWaitSlot {
     std::atomic<bool> active{false};
     std::atomic<std::uint64_t> thread_id{0};
@@ -393,6 +457,10 @@ struct GuestWaitSlot {
     std::atomic<std::int64_t> num_handles{0};
     std::atomic<std::int64_t> timeout_ns{0};
     std::atomic<std::int64_t> start_ms{0};
+    // v0.9: resolved identity of the first waited object.
+    std::atomic<std::uintptr_t> obj0{0};
+    std::atomic<const char*> type0{"?"};
+    std::atomic<const char*> owner0{"unregistered"};
 };
 inline GuestWaitSlot* GuestWaitSlots() {
     static GuestWaitSlot slots[64];
@@ -400,7 +468,8 @@ inline GuestWaitSlot* GuestWaitSlots() {
 }
 inline int NoteGuestWaitBegin(std::uint64_t thread_id, std::uint64_t handle0,
                               std::uint64_t handle1, std::int64_t num_handles,
-                              std::int64_t timeout_ns) {
+                              std::int64_t timeout_ns, std::uintptr_t obj0 = 0,
+                              const char* type0 = "?", const char* owner0 = "unregistered") {
     GuestWaitSlot* slots = GuestWaitSlots();
     for (int i = 0; i < 64; ++i) {
         bool expected = false;
@@ -412,13 +481,17 @@ inline int NoteGuestWaitBegin(std::uint64_t thread_id, std::uint64_t handle0,
             slots[i].num_handles.store(num_handles, std::memory_order_relaxed);
             slots[i].timeout_ns.store(timeout_ns, std::memory_order_relaxed);
             slots[i].start_ms.store(NowMs(), std::memory_order_relaxed);
+            slots[i].obj0.store(obj0, std::memory_order_relaxed);
+            slots[i].type0.store(type0, std::memory_order_relaxed);
+            slots[i].owner0.store(owner0, std::memory_order_relaxed);
             ++GuestWaitsRef();
             if (timeout_ns < 0 || timeout_ns > 1000000000LL) {
                 LOG_WARNING(Render_Vulkan,
                             "Citron diag GUEST WAIT begin slot={} thread={} handles=[{:#x},{:#x}] "
-                            "num_handles={} timeout_ns={} vsyncs={} queue_buffers={} frames={}",
-                            i, thread_id, handle0, handle1, num_handles, timeout_ns,
-                            VsyncsRef().load(std::memory_order_relaxed),
+                            "num_handles={} timeout_ns={} obj0={:#x} type0={} owner0={} "
+                            "vsyncs={} queue_buffers={} frames={}",
+                            i, thread_id, handle0, handle1, num_handles, timeout_ns, obj0, type0,
+                            owner0, VsyncsRef().load(std::memory_order_relaxed),
                             QueueBuffersRef().load(std::memory_order_relaxed),
                             FramesPresentedRef().load(std::memory_order_relaxed));
             }
@@ -453,13 +526,16 @@ inline void DumpGuestWaits() {
             ++active;
             LOG_ERROR(Render_Vulkan,
                       "Citron diag GUEST WAIT ACTIVE slot={} thread={} handles=[{:#x},{:#x}] "
-                      "num_handles={} timeout_ns={} age_ms={}",
+                      "num_handles={} timeout_ns={} age_ms={} obj0={:#x} type0={} owner0={}",
                       i, slots[i].thread_id.load(std::memory_order_relaxed),
                       slots[i].handle0.load(std::memory_order_relaxed),
                       slots[i].handle1.load(std::memory_order_relaxed),
                       slots[i].num_handles.load(std::memory_order_relaxed),
                       slots[i].timeout_ns.load(std::memory_order_relaxed),
-                      NowMs() - slots[i].start_ms.load(std::memory_order_relaxed));
+                      NowMs() - slots[i].start_ms.load(std::memory_order_relaxed),
+                      slots[i].obj0.load(std::memory_order_relaxed),
+                      slots[i].type0.load(std::memory_order_relaxed),
+                      slots[i].owner0.load(std::memory_order_relaxed));
         }
     }
     LOG_ERROR(Render_Vulkan,
@@ -918,7 +994,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v0.8 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v0.9 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -1258,14 +1334,22 @@ patch(APP_FUNCTIONS,
 # on heartbeat while no frame presented. Workers stay 2, BCn per game,
 # async off. Success: name the guest wait where Smash stays.
 patch(SVC_SYNC, '#include "common/scope_exit.h"\n',
-      '#include "common/citron_diag.h"\n#include "common/scope_exit.h"\n')
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n'
+      '#include "common/scope_exit.h"\n#include "core/hle/kernel/k_event.h"\n'
+      '#include "core/hle/kernel/k_process.h"\n'
+      '#include "core/hle/kernel/k_scheduler.h"\n')
 patch(SVC_SYNC,
       """    // Wait on the objects.
     Result res = KSynchronizationObject::Wait(system.Kernel(), out_index, objs.data(), num_handles, timeout);
 """,
-      """    // Citron Reborn v0.8: register unsatisfied guest waits by thread/handle.
+      """    // Citron Reborn v0.8/v0.9: register unsatisfied guest waits and
+    // resolve each handle to its object type/owner. The signaled check
+    // runs under the scheduler lock: v0.8 called IsSignaled unlocked,
+    // which is what fired the k_readable_event assert in the v0.8 log
+    // (instrumentation artifact, not the hang itself).
     int citron_guest_slot = -1;
     {
+        KScopedSchedulerLock citron_lock{system.Kernel()};
         bool citron_any_signaled = false;
         for (auto i = 0; i < num_handles; ++i) {
             if (objs[i]->IsSignaled(system.Kernel())) {
@@ -1274,11 +1358,51 @@ patch(SVC_SYNC,
             }
         }
         if (!citron_any_signaled && num_handles > 0) {
+            const auto citron_thread = GetCurrentThread(system.Kernel()).GetThreadId();
+            const char* citron_type0 = "?";
+            const char* citron_owner0 = "unregistered";
+            for (auto i = 0; i < num_handles; ++i) {
+                auto* citron_obj = objs[i];
+                const auto citron_owner = Citron::Diag::LookupEventOwner(citron_obj);
+                if (i == 0) {
+                    citron_type0 = citron_obj->GetTypeName();
+                    citron_owner0 = citron_owner.name;
+                }
+                std::uintptr_t citron_parent = 0;
+                std::uint64_t citron_parent_owner_program = 0;
+                if (auto* citron_readable = citron_obj->DynamicCast<KReadableEvent*>();
+                    citron_readable != nullptr && citron_readable->GetParent() != nullptr) {
+                    citron_parent =
+                        reinterpret_cast<std::uintptr_t>(citron_readable->GetParent());
+                    if (auto* citron_parent_owner = citron_readable->GetParent()->GetOwner();
+                        citron_parent_owner != nullptr) {
+                        citron_parent_owner_program = citron_parent_owner->GetProgramId();
+                    }
+                }
+                std::uint64_t citron_owner_program = 0;
+                std::uint64_t citron_owner_pid = 0;
+                if (auto* citron_obj_owner = citron_obj->GetOwner();
+                    citron_obj_owner != nullptr) {
+                    citron_owner_program = citron_obj_owner->GetProgramId();
+                    citron_owner_pid = citron_obj_owner->GetProcessId();
+                }
+                LOG_WARNING(Render_Vulkan,
+                            "Citron diag GUEST WAIT resolve thread={} handle={:#x} type={} "
+                            "obj={:#x} parent={:#x} parent_owner_program={:#x} "
+                            "owner_program={:#x} owner_pid={} registered_owner={} "
+                            "registered_program={:#x} registered_applet={} timeout_ns={}",
+                            citron_thread, static_cast<std::uint64_t>(handles.data()[i]),
+                            citron_obj->GetTypeName(),
+                            reinterpret_cast<std::uintptr_t>(citron_obj), citron_parent,
+                            citron_parent_owner_program, citron_owner_program, citron_owner_pid,
+                            citron_owner.name, citron_owner.program_id, citron_owner.applet_id,
+                            timeout_ns);
+            }
             citron_guest_slot = Citron::Diag::NoteGuestWaitBegin(
-                GetCurrentThread(system.Kernel()).GetThreadId(),
-                static_cast<std::uint64_t>(handles.data()[0]),
-                num_handles > 1 ? static_cast<std::uint64_t>(handles.data()[1]) : 0,
-                num_handles, timeout_ns);
+                citron_thread, static_cast<std::uint64_t>(handles.data()[0]),
+                num_handles > 1 ? static_cast<std::uint64_t>(handles.data()[1]) : 0, num_handles,
+                timeout_ns, reinterpret_cast<std::uintptr_t>(objs[0]), citron_type0,
+                citron_owner0);
         }
     }
     // Wait on the objects.
@@ -1312,6 +1436,339 @@ patch(BQ_PRODUCER,
         LOG_WARNING(Render_Vulkan, "Citron diag: FIRST guest QueueBuffer slot={}", slot);
     }
     s64 timestamp{};
+""")
+
+# --- v0.9: identify the owner of the waited event (AM focus) --------------
+# v0.8 device log (Thaynan, SSB Ultimate 13.0.5 + DLC, clean game): one
+# single guest wait in the whole log -- thread 80, handle 0x381fa, infinite
+# timeout, from 16.059s right after AM SetFocusHandlingMode(notify=true) /
+# SetOutOfFocusSuspendingEnabled / SetGamePlayRecordingState, age growing
+# to 64s, queue_buffers=0, frames=0, vsyncs counting. Criterion met, but
+# the event owner is still unknown, and the k_readable_event assert in that
+# log was our own unlocked IsSignaled check (fixed above with the scheduler
+# lock). v0.9 changes no behaviour and forces no signal: it registers every
+# AM-owned readable event by pointer (Applet ctor + the getters that hand
+# them to the guest, with applet/program ids, so the working system applet
+# is the comparison), logs AM focus/message flow (SignalSystemEventIfNeeded
+# decision, Push/PopMessage, ReceiveMessage, SetFocusHandlingMode), logs
+# readable-event Signal/Clear/Reset transitions for AM-owned events, and
+# registers guest-created events. Success: name whose event thread 80 waits
+# on and who failed to signal it; v1.0 tests the surgical workaround.
+# Workers stay 2, BCn per game, async off.
+
+# Applet ctor: register every AM-owned event by readable pointer.
+patch(APPLET_CPP, '#include "core/core.h"\n',
+      '#include "common/citron_diag.h"\n#include "core/core.h"\n')
+patch(APPLET_CPP,
+      """    aruid.pid = process->GetProcessId();
+    program_id = process->GetProgramId();
+}
+""",
+      """    aruid.pid = process->GetProcessId();
+    program_id = process->GetProgramId();
+    // Citron Reborn v0.9: register AM-owned events for wait resolution.
+    Citron::Diag::NoteEventOwner(lifecycle_manager.GetSystemEvent().GetHandle(),
+                                 "am-system-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(
+        lifecycle_manager.GetOperationModeChangedSystemEvent().GetHandle(),
+        "am-operation-mode-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(lifecycle_manager.GetHDCPStateChangedEvent().GetHandle(),
+                                 "am-hdcp-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(overlay_event.GetHandle(), "am-overlay-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(gpu_error_detected_event.GetHandle(),
+                                 "am-gpu-error-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(friend_invitation_storage_channel_event.GetHandle(),
+                                 "am-friend-invitation-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(notification_storage_channel_event.GetHandle(),
+                                 "am-notification-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(health_warning_disappeared_system_event.GetHandle(),
+                                 "am-health-warning-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(unknown_event.GetHandle(), "am-unknown-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(acquired_sleep_lock_event.GetHandle(),
+                                 "am-acquired-sleep-lock-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(pop_from_general_channel_event.GetHandle(),
+                                 "am-pop-general-channel-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(library_applet_launchable_event.GetHandle(),
+                                 "am-library-applet-launchable-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(accumulated_suspended_tick_changed_event.GetHandle(),
+                                 "am-suspended-tick-event", program_id, 0);
+    Citron::Diag::NoteEventOwner(sleep_lock_event.GetHandle(), "am-sleep-lock-event",
+                                 program_id, 0);
+    Citron::Diag::NoteEventOwner(state_changed_event.GetHandle(), "am-state-changed-event",
+                                 program_id, 0);
+}
+""")
+
+# Lifecycle manager: log the focus/message signalling decision.
+patch(LIFECYCLE_MANAGER, '#include "common/assert.h"\n',
+      '#include "common/assert.h"\n#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(LIFECYCLE_MANAGER,
+      """void LifecycleManager::PushUnorderedMessage(Kernel::KernelCore& kernel, AppletMessage message) {
+    m_unordered_messages.push_back(message);
+    this->SignalSystemEventIfNeeded(kernel);
+}
+""",
+      """void LifecycleManager::PushUnorderedMessage(Kernel::KernelCore& kernel, AppletMessage message) {
+    // Citron Reborn v0.9: name AM messages pushed to the guest.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM PushUnorderedMessage message={} is_application={} "
+                "system_event={:#x}",
+                static_cast<u32>(message), m_is_application,
+                reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+    m_unordered_messages.push_back(message);
+    this->SignalSystemEventIfNeeded(kernel);
+}
+""")
+patch(LIFECYCLE_MANAGER,
+      """void LifecycleManager::SignalSystemEventIfNeeded(Kernel::KernelCore& kernel) {
+    // Check our cached value for the system event.
+    const bool applet_message_available = m_applet_message_available;
+
+    // If it's not current, we need to do an update, either clearing or signaling.
+    if (applet_message_available != this->ShouldSignalSystemEvent()) {
+        if (!applet_message_available) {
+            m_system_event.Signal(kernel);
+            m_applet_message_available = true;
+        } else {
+            m_system_event.Clear(kernel);
+            m_applet_message_available = false;
+        }
+    }
+}
+""",
+      """void LifecycleManager::SignalSystemEventIfNeeded(Kernel::KernelCore& kernel) {
+    // Check our cached value for the system event.
+    const bool applet_message_available = m_applet_message_available;
+    const bool should_signal = this->ShouldSignalSystemEvent();
+    // Citron Reborn v0.9: log every AM focus/message signalling decision.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM SignalSystemEventIfNeeded is_application={} cached={} "
+                "should={} action={} focus_notif_enabled={} has_focus_changed={} "
+                "requested_focus={} ack_focus={} unordered={} system_event={:#x}",
+                m_is_application, applet_message_available, should_signal,
+                applet_message_available == should_signal
+                    ? "none"
+                    : (should_signal ? "signal" : "clear"),
+                m_focus_state_changed_notification_enabled, m_has_focus_state_changed,
+                static_cast<u32>(m_requested_focus_state),
+                static_cast<u32>(m_acknowledged_focus_state), m_unordered_messages.size(),
+                reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+
+    // If it's not current, we need to do an update, either clearing or signaling.
+    if (applet_message_available != should_signal) {
+        if (!applet_message_available) {
+            m_system_event.Signal(kernel);
+            m_applet_message_available = true;
+        } else {
+            m_system_event.Clear(kernel);
+            m_applet_message_available = false;
+        }
+    }
+}
+""")
+patch(LIFECYCLE_MANAGER,
+      """bool LifecycleManager::PopMessage(Kernel::KernelCore& kernel, AppletMessage* out_message) {
+    const auto message = this->PopMessageInOrderOfPriority();
+    this->SignalSystemEventIfNeeded(kernel);
+""",
+      """bool LifecycleManager::PopMessage(Kernel::KernelCore& kernel, AppletMessage* out_message) {
+    const auto message = this->PopMessageInOrderOfPriority();
+    // Citron Reborn v0.9: name AM messages popped by the guest.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM PopMessage message={} is_application={} system_event={:#x}",
+                static_cast<u32>(message), m_is_application,
+                reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+    this->SignalSystemEventIfNeeded(kernel);
+""")
+
+# Common state getter: register/log the events handed to the guest.
+patch(COMMON_STATE_GETTER, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(COMMON_STATE_GETTER,
+      """Result ICommonStateGetter::GetEventHandle(OutCopyHandle<Kernel::KReadableEvent> out_event) {
+    LOG_DEBUG(Service_AM, "called");
+    *out_event = m_applet->lifecycle_manager.GetSystemEvent().GetHandle();
+    R_SUCCEED();
+}
+""",
+      """Result ICommonStateGetter::GetEventHandle(OutCopyHandle<Kernel::KReadableEvent> out_event) {
+    LOG_DEBUG(Service_AM, "called");
+    *out_event = m_applet->lifecycle_manager.GetSystemEvent().GetHandle();
+    // Citron Reborn v0.9: this is the AM message/focus event handle.
+    Citron::Diag::NoteEventOwner(*out_event, "am-system-event", m_applet->program_id,
+                                 static_cast<u64>(m_applet->applet_id));
+    R_SUCCEED();
+}
+""")
+patch(COMMON_STATE_GETTER,
+      """    LOG_DEBUG(Service_AM, "called, returning message={} to applet_id={}",
+             static_cast<u32>(*out_applet_message), static_cast<u32>(m_applet->applet_id));
+""",
+      """    LOG_DEBUG(Service_AM, "called, returning message={} to applet_id={}",
+             static_cast<u32>(*out_applet_message), static_cast<u32>(m_applet->applet_id));
+    // Citron Reborn v0.9: name AM messages received by the guest.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM ReceiveMessage message={} applet_id={} program_id={:#x}",
+                static_cast<u32>(*out_applet_message), static_cast<u32>(m_applet->applet_id),
+                m_applet->program_id);
+""")
+patch(COMMON_STATE_GETTER,
+      """    *out_event = m_applet->sleep_lock_event.GetHandle();
+    R_SUCCEED();
+}
+
+Result ICommonStateGetter::GetReaderLockAccessorEx(
+""",
+      """    *out_event = m_applet->sleep_lock_event.GetHandle();
+    Citron::Diag::NoteEventOwner(*out_event, "am-sleep-lock-event", m_applet->program_id,
+                                 static_cast<u64>(m_applet->applet_id));
+    R_SUCCEED();
+}
+
+Result ICommonStateGetter::GetReaderLockAccessorEx(
+""")
+patch(COMMON_STATE_GETTER,
+      """    *out_event = m_applet->lifecycle_manager.GetOperationModeChangedSystemEvent().GetHandle();
+    R_SUCCEED();
+}
+""",
+      """    *out_event = m_applet->lifecycle_manager.GetOperationModeChangedSystemEvent().GetHandle();
+    Citron::Diag::NoteEventOwner(*out_event, "am-operation-mode-event", m_applet->program_id,
+                                 static_cast<u64>(m_applet->applet_id));
+    R_SUCCEED();
+}
+""")
+patch(COMMON_STATE_GETTER,
+      """    *out_event = m_applet->lifecycle_manager.GetHDCPStateChangedEvent().GetHandle();
+    R_SUCCEED();
+}
+""",
+      """    *out_event = m_applet->lifecycle_manager.GetHDCPStateChangedEvent().GetHandle();
+    Citron::Diag::NoteEventOwner(*out_event, "am-hdcp-event", m_applet->program_id,
+                                 static_cast<u64>(m_applet->applet_id));
+    R_SUCCEED();
+}
+""")
+
+# Self controller: focus mode entry with the system event pointer.
+patch(SELF_CONTROLLER, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(SELF_CONTROLLER,
+      """    m_applet->library_applet_launchable_event.Signal(system.Kernel());
+    *out_event = m_applet->library_applet_launchable_event.GetHandle();
+""",
+      """    m_applet->library_applet_launchable_event.Signal(system.Kernel());
+    *out_event = m_applet->library_applet_launchable_event.GetHandle();
+    Citron::Diag::NoteEventOwner(*out_event, "am-library-applet-launchable-event",
+                                 m_applet->program_id, static_cast<u64>(m_applet->applet_id));
+""")
+patch(SELF_CONTROLLER,
+      """    std::scoped_lock lk{m_applet->lock};
+    m_applet->lifecycle_manager.SetFocusStateChangedNotificationEnabled(system.Kernel(), notify);
+    m_applet->lifecycle_manager.SetFocusHandlingMode(suspend);
+    m_applet->UpdateSuspensionStateLocked(true);
+""",
+      """    std::scoped_lock lk{m_applet->lock};
+    // Citron Reborn v0.9: focus entry with the AM system event pointer.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM SetFocusHandlingMode notify={} background={} suspend={} "
+                "applet_id={} program_id={:#x} system_event={:#x}",
+                notify, background, suspend, static_cast<u32>(m_applet->applet_id),
+                m_applet->program_id,
+                reinterpret_cast<std::uintptr_t>(
+                    m_applet->lifecycle_manager.GetSystemEvent().GetHandle()));
+    m_applet->lifecycle_manager.SetFocusStateChangedNotificationEnabled(system.Kernel(), notify);
+    m_applet->lifecycle_manager.SetFocusHandlingMode(suspend);
+    m_applet->UpdateSuspensionStateLocked(true);
+""")
+
+# Guest-created events + guest Signal/Clear entry points.
+patch(SVC_EVENT, '#include "common/scope_exit.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/scope_exit.h"\n'
+      '#include "core/hle/kernel/k_thread.h"\n')
+patch(SVC_EVENT,
+      """    // Add the readable event to the handle table.
+    R_RETURN(handle_table.Add(system.Kernel(), out_read, std::addressof(event->GetReadableEvent())));
+""",
+      """    // Add the readable event to the handle table.
+    const Result citron_add_result =
+        handle_table.Add(system.Kernel(), out_read, std::addressof(event->GetReadableEvent()));
+    if (citron_add_result.IsSuccess()) {
+        // Citron Reborn v0.9: guest-created event, signalled by the guest.
+        Citron::Diag::NoteEventOwner(
+            std::addressof(event->GetReadableEvent()), "guest-created-event",
+            GetCurrentProcess(system.Kernel()).GetProgramId(),
+            GetCurrentThread(system.Kernel()).GetThreadId());
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag CreateEvent write_handle={:#x} read_handle={:#x} "
+                    "readable={:#x} thread={}",
+                    static_cast<std::uint64_t>(*out_write),
+                    static_cast<std::uint64_t>(*out_read),
+                    reinterpret_cast<std::uintptr_t>(
+                        std::addressof(event->GetReadableEvent())),
+                    GetCurrentThread(system.Kernel()).GetThreadId());
+    }
+    R_RETURN(citron_add_result);
+""")
+
+# Readable event transitions: who actually signals/clears, by owner name.
+patch(K_READABLE_EVENT, '#include "common/assert.h"\n',
+      '#include "common/assert.h"\n#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(K_READABLE_EVENT,
+      """Result KReadableEvent::Signal(KernelCore& kernel) {
+    KScopedSchedulerLock lk{kernel};
+    if (!m_is_signaled) {
+        m_is_signaled = true;
+        this->NotifyAvailable(kernel);
+    }
+    R_SUCCEED();
+}
+""",
+      """Result KReadableEvent::Signal(KernelCore& kernel) {
+    KScopedSchedulerLock lk{kernel};
+    // Citron Reborn v0.9: log signal transitions by registered owner.
+    const auto citron_owner = Citron::Diag::LookupEventOwner(this);
+    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag EVENT Signal ptr={:#x} owner={} program_id={:#x} "
+                    "applet_id={} was_signaled={}",
+                    reinterpret_cast<std::uintptr_t>(this), citron_owner.name,
+                    citron_owner.program_id, citron_owner.applet_id, m_is_signaled);
+    }
+    if (!m_is_signaled) {
+        m_is_signaled = true;
+        this->NotifyAvailable(kernel);
+    }
+    R_SUCCEED();
+}
+""")
+patch(K_READABLE_EVENT,
+      """Result KReadableEvent::Reset(KernelCore& kernel) {
+    KScopedSchedulerLock lk{kernel};
+
+    R_UNLESS(m_is_signaled, ResultInvalidState);
+
+    m_is_signaled = false;
+    R_SUCCEED();
+}
+""",
+      """Result KReadableEvent::Reset(KernelCore& kernel) {
+    KScopedSchedulerLock lk{kernel};
+    // Citron Reborn v0.9: log clear/reset transitions by registered owner.
+    const auto citron_owner = Citron::Diag::LookupEventOwner(this);
+    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag EVENT Reset ptr={:#x} owner={} program_id={:#x} "
+                    "applet_id={} was_signaled={}",
+                    reinterpret_cast<std::uintptr_t>(this), citron_owner.name,
+                    citron_owner.program_id, citron_owner.applet_id, m_is_signaled);
+    }
+
+    R_UNLESS(m_is_signaled, ResultInvalidState);
+
+    m_is_signaled = false;
+    R_SUCCEED();
+}
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
