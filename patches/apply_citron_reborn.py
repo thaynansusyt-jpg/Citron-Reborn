@@ -81,16 +81,16 @@ patch(SETTINGS, "ScalingFilter::NearestNeighbor", "ScalingFilter::Bilinear")
 patch(SETTINGS, "GpuAccuracy::High,\n                                                      \"gpu_accuracy\"",
       "GpuAccuracy::Low,\n                                                      \"gpu_accuracy\"")
 # Async shader building: less stutter while shaders compile on Mali.
-patch(SETTINGS, 'use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders"',
-      'use_asynchronous_shaders{linkage, true, "use_asynchronous_shaders"')
+# v0.4: async shaders default stays OFF on Mali (Smash hang triage);
+# per-game profile can re-enable. Speed preset patched below too.
 # Frame pacing targeted at 30 fps games (Pokemon Sword) instead of Auto/120.
 patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.3-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.4-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.3-mali"')
+      'versionName = "0.4-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -121,46 +121,34 @@ patch(VULKAN_DEVICE,
     }
 """)
 
-# --- v0.3 fix: BCn->ASTC/EAC recompression off on ARM Mali ------------------
-# v0.2 test (Mali-G610): serializing pipeline compilation removed the
-# "Device loss" signature, but Pokemon Sword still crashed twice in the same
-# first 3D cutscene (Wooloo), which loads a new heavy texture set. Next
-# suspect, one at a time: the GPU compute passes that recompress BCn
-# textures to ASTC and BC4/BC5 to EAC. Disable both at the point of use for
-# the ARM proprietary driver, regardless of the saved bcn_astc_recompression
-# setting (installing over v0.2 keeps the old config; a default change alone
-# would not apply). Textures then take the plain BCn decode path that already
-# exists for devices without native BCn (bcn_decode_pass), at the cost of
-# more texture memory. Async shaders stay on; that is the next test if this
-# one still crashes.
+# --- v0.4: BCn recompression back ON (respect setting/per-game profile) ----
+# v0.3 forced BCn->ASTC/EAC off on Mali for Pokemon Sword/Wooloo, but Smash
+# Ultimate then hung forever in "Criando shaders" (pipeline count 0, async
+# shaders/GPU off, BCn setting true yet forced off): uncompressed BCn decode
+# blows texture memory. v0.4 removes the silent override: the setting
+# (default true, per-game profile wins) decides. Pokemon can disable BCn in
+# its own profile if Wooloo regresses. Banner logs effective config.
 patch(VK_TEXTURE_CACHE,
       """    VideoCore::Surface::SetBcnAstcRecompression(
         !device.IsOptimalBcnSupported() && device.IsOptimalAstcSupported() &&
         Settings::values.bcn_astc_recompression.GetValue());
 """,
-      """    // Citron Reborn: BCn->ASTC/EAC recompression off on ARM Mali (see the
-    // v0.3 note in patches/apply_citron_reborn.py). One suspect at a time.
-    const bool citron_bcn_recompression_allowed =
-        device.GetDriverID() != VK_DRIVER_ID_ARM_PROPRIETARY;
-    if (!citron_bcn_recompression_allowed) {
-        LOG_WARNING(Render_Vulkan,
-                    "ARM Mali: BCn to ASTC/EAC recompression disabled");
-    }
+      """    LOG_WARNING(Render_Vulkan,
+                "Citron Reborn v0.4 banner: bcn_setting={} native_bcn={} astc={} "
+                "async_shaders={} async_gpu={}",
+                Settings::values.bcn_astc_recompression.GetValue(),
+                device.IsOptimalBcnSupported(), device.IsOptimalAstcSupported(),
+                Settings::values.use_asynchronous_shaders.GetValue(),
+                Settings::values.use_asynchronous_gpu_emulation.GetValue());
     VideoCore::Surface::SetBcnAstcRecompression(
-        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
-        device.IsOptimalAstcSupported() &&
+        !device.IsOptimalBcnSupported() && device.IsOptimalAstcSupported() &&
         Settings::values.bcn_astc_recompression.GetValue());
 """)
-patch(VK_TEXTURE_CACHE,
-      """    VideoCore::Surface::SetBcnEacRecompression(
-        !device.IsOptimalBcnSupported() && device.IsOptimalEtc2Supported() &&
-        Settings::values.bcn_astc_recompression.GetValue());
-""",
-      """    VideoCore::Surface::SetBcnEacRecompression(
-        citron_bcn_recompression_allowed && !device.IsOptimalBcnSupported() &&
-        device.IsOptimalEtc2Supported() &&
-        Settings::values.bcn_astc_recompression.GetValue());
-""")
+
+# Speed preset must not re-enable async shaders
+patch("src/android/app/src/main/java/dev/lemon/lemon_emu/utils/PerformancePresets.kt",
+      "bool(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS, true)",
+      "bool(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS, false)")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
