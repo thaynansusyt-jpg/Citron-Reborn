@@ -91,9 +91,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.4-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.5-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.4-mali"')
+      'versionName = "0.5-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -103,8 +103,15 @@ patch(GRADLE, "versionName = getGitVersion()",
 # ARM proprietary driver so PipelineCache uses exactly 1 worker. This is a
 # code decision by driver, so it applies even with a saved config.ini from
 # v0.1 (installing over keeps the old settings; defaults alone would not).
-# Async shaders stay on: draws are skipped until their pipeline is ready
-# instead of stalling on the single worker.
+# v0.5 (Emboar plan, Smash focus): v0.4 hung identically on Smash with BCn
+# on, killing BCn as the suspect. Next suspect is this single serialized
+# worker (with async shaders off since v0.4, compilation can stall the
+# loading screen). Relax it in a controlled way: exactly 2 workers on ARM
+# Mali (the base default, capped here regardless of the saved
+# pipeline_worker_count, which can go up to 8), async stays off, counter
+# stays. If the counter moves and the screen advances, serialization was
+# it; if it hangs with the counter moving, the suspect shifts to
+# synchronization/presentation.
 patch(VULKAN_DEVICE,
       """    has_broken_compute =
         CheckBrokenCompute(properties.driver.driverID, properties.properties.driverVersion) &&
@@ -116,11 +123,12 @@ patch(VULKAN_DEVICE,
 
     // Citron Reborn: the ARM Mali driver lost the device under parallel
     // pipeline compilation in the first 3D scene of Pokemon Sword
-    // (Mali-G610). Serialize compilation to a single worker.
+    // (Mali-G610). v0.2 serialized to 1 worker; v0.5 relaxes to a low cap
+    // of 2 workers (Smash hang suspect, see patch notes).
     has_broken_parallel_compiling = driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
     if (has_broken_parallel_compiling) {
         LOG_WARNING(Render_Vulkan,
-                    "ARM Mali: serializing pipeline compilation (1 worker)");
+                    "ARM Mali: capping pipeline compilation (2 workers)");
     }
 """)
 
@@ -165,12 +173,12 @@ patch(VK_TEXTURE_CACHE,
         Settings::values.bcn_astc_recompression.GetValue());
 """)
 
-# --- v0.4: async shaders off + pipeline counter in the log ------------------
-# Emboar plan: async stays off (suspect in the Smash hang), pipeline workers
-# stay at the serialized minimum from v0.2 (1 worker on ARM Mali; "pipeline
-# em 0" = no extra parallel workers, never literally zero, which would
-# deadlock), and a counter logs every 128 graphics pipelines created so the
-# next device log shows exactly how far compilation got before a hang.
+# --- v0.4/v0.5: async off, pipeline counter, worker cap ---------------------
+# Emboar plan: async stays off, a counter logs every 128 graphics pipelines
+# created so the device log shows exactly how far compilation got before a
+# hang, and v0.5 caps ARM Mali pipeline workers at exactly 2 (relaxing the
+# v0.2 single-worker serialization in a controlled way; the saved
+# pipeline_worker_count can otherwise reach 8).
 patch(VK_PIPELINE_CACHE,
       "      use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},",
       """      // Citron Reborn v0.4: async shaders forced off (see patch notes).
@@ -191,6 +199,11 @@ patch(VK_PIPELINE_CACHE,
 """)
 patch(VK_PIPELINE_CACHE, "#include <algorithm>\n",
       "#include <algorithm>\n#include <atomic>\n")
+patch(VK_PIPELINE_CACHE,
+      "      workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),",
+      """      // Citron Reborn v0.5: low cap of 2 pipeline workers on ARM Mali
+      // (relaxing the v0.2 single-worker serialization, see patch notes).
+      workers(device.HasBrokenParallelShaderCompiling() ? 2ULL : GetTotalPipelineWorkers(),""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
