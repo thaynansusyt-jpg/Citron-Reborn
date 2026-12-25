@@ -91,7 +91,7 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.5-mali ------------------------------------------------------
+# --- Version: v0.5-mali (retry build) --------------------------------------
 patch(GRADLE, "versionName = getGitVersion()",
       'versionName = "0.5-mali"')
 
