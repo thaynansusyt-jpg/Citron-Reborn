@@ -78,6 +78,9 @@ PULLER = "src/video_core/engines/puller.cpp"
 APPLET_MANAGER = "src/core/hle/service/am/applet_manager.cpp"
 ACC_CPP = "src/core/hle/service/acc/acc.cpp"
 APP_FUNCTIONS = "src/core/hle/service/am/service/application_functions.cpp"
+SVC_SYNC = "src/core/hle/kernel/svc/svc_synchronization.cpp"
+VSYNC_MANAGER = "src/core/hle/service/vi/vsync_manager.cpp"
+BQ_PRODUCER = "src/core/hle/service/nvnflinger/buffer_queue_producer.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -119,9 +122,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.7-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.8-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.7-mali"')
+      'versionName = "0.8-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -361,6 +364,114 @@ inline std::atomic<std::uint64_t>& SyncPendingRef() {
     static std::atomic<std::uint64_t> value{0};
     return value;
 }
+// --- v0.8: guest (kernel) wait registry + vsync/present counters --------
+// v0.7 proved every graphics synchronisation is satisfied (syncpoint to
+// 15, NVDRV waits served) and Smash then stops calling services after
+// PopLaunchParameter/GetTouchScreenMode/SetPollingMode, frames=0. The
+// wait is inside the guest: WaitSynchronization on a kernel event, a
+// vsync/present event, or a thread that never wakes. v0.8 registers every
+// unsatisfied guest wait (thread id, handles, timeout, start) and the
+// watchdog dumps the still-active ones, so the log names the exact guest
+// wait. Vsync signals and guest QueueBuffer calls are counted too.
+inline std::atomic<std::uint64_t>& VsyncsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& QueueBuffersRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& GuestWaitsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+struct GuestWaitSlot {
+    std::atomic<bool> active{false};
+    std::atomic<std::uint64_t> thread_id{0};
+    std::atomic<std::uint64_t> handle0{0};
+    std::atomic<std::uint64_t> handle1{0};
+    std::atomic<std::int64_t> num_handles{0};
+    std::atomic<std::int64_t> timeout_ns{0};
+    std::atomic<std::int64_t> start_ms{0};
+};
+inline GuestWaitSlot* GuestWaitSlots() {
+    static GuestWaitSlot slots[64];
+    return slots;
+}
+inline int NoteGuestWaitBegin(std::uint64_t thread_id, std::uint64_t handle0,
+                              std::uint64_t handle1, std::int64_t num_handles,
+                              std::int64_t timeout_ns) {
+    GuestWaitSlot* slots = GuestWaitSlots();
+    for (int i = 0; i < 64; ++i) {
+        bool expected = false;
+        if (slots[i].active.compare_exchange_strong(expected, true,
+                                                    std::memory_order_relaxed)) {
+            slots[i].thread_id.store(thread_id, std::memory_order_relaxed);
+            slots[i].handle0.store(handle0, std::memory_order_relaxed);
+            slots[i].handle1.store(handle1, std::memory_order_relaxed);
+            slots[i].num_handles.store(num_handles, std::memory_order_relaxed);
+            slots[i].timeout_ns.store(timeout_ns, std::memory_order_relaxed);
+            slots[i].start_ms.store(NowMs(), std::memory_order_relaxed);
+            ++GuestWaitsRef();
+            if (timeout_ns < 0 || timeout_ns > 1000000000LL) {
+                LOG_WARNING(Render_Vulkan,
+                            "Citron diag GUEST WAIT begin slot={} thread={} handles=[{:#x},{:#x}] "
+                            "num_handles={} timeout_ns={} vsyncs={} queue_buffers={} frames={}",
+                            i, thread_id, handle0, handle1, num_handles, timeout_ns,
+                            VsyncsRef().load(std::memory_order_relaxed),
+                            QueueBuffersRef().load(std::memory_order_relaxed),
+                            FramesPresentedRef().load(std::memory_order_relaxed));
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+inline void NoteGuestWaitEnd(int slot, std::int64_t result, std::int64_t out_index) {
+    if (slot < 0 || slot >= 64) {
+        return;
+    }
+    GuestWaitSlot& s = GuestWaitSlots()[slot];
+    const std::int64_t age_ms = NowMs() - s.start_ms.load(std::memory_order_relaxed);
+    if (age_ms >= 1000 || s.timeout_ns.load(std::memory_order_relaxed) < 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag GUEST WAIT end slot={} thread={} handles=[{:#x},{:#x}] "
+                    "num_handles={} timeout_ns={} age_ms={} result={:#x} out_index={}",
+                    slot, s.thread_id.load(std::memory_order_relaxed),
+                    s.handle0.load(std::memory_order_relaxed),
+                    s.handle1.load(std::memory_order_relaxed),
+                    s.num_handles.load(std::memory_order_relaxed),
+                    s.timeout_ns.load(std::memory_order_relaxed), age_ms, result, out_index);
+    }
+    s.active.store(false, std::memory_order_relaxed);
+}
+inline void DumpGuestWaits() {
+    GuestWaitSlot* slots = GuestWaitSlots();
+    int active = 0;
+    for (int i = 0; i < 64; ++i) {
+        if (slots[i].active.load(std::memory_order_relaxed)) {
+            ++active;
+            LOG_ERROR(Render_Vulkan,
+                      "Citron diag GUEST WAIT ACTIVE slot={} thread={} handles=[{:#x},{:#x}] "
+                      "num_handles={} timeout_ns={} age_ms={}",
+                      i, slots[i].thread_id.load(std::memory_order_relaxed),
+                      slots[i].handle0.load(std::memory_order_relaxed),
+                      slots[i].handle1.load(std::memory_order_relaxed),
+                      slots[i].num_handles.load(std::memory_order_relaxed),
+                      slots[i].timeout_ns.load(std::memory_order_relaxed),
+                      NowMs() - slots[i].start_ms.load(std::memory_order_relaxed));
+        }
+    }
+    LOG_ERROR(Render_Vulkan,
+              "Citron diag GUEST WAITS summary active={} total={} vsyncs={} queue_buffers={} "
+              "acquires={} frames={}",
+              active, GuestWaitsRef().load(std::memory_order_relaxed),
+              VsyncsRef().load(std::memory_order_relaxed),
+              QueueBuffersRef().load(std::memory_order_relaxed),
+              AcquiresRef().load(std::memory_order_relaxed),
+              FramesPresentedRef().load(std::memory_order_relaxed));
+}
+
 inline std::atomic<std::uint64_t>& SyncLogBudgetRef() {
     static std::atomic<std::uint64_t> value{0};
     return value;
@@ -467,6 +578,7 @@ inline void StartWatchdog() {
                           NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
                           SyncWaitsRef().load(std::memory_order_relaxed),
                           SyncPendingRef().load(std::memory_order_relaxed));
+                DumpGuestWaits();
             }
             if (age_ms >= 60000 && reported_60_start != start) {
                 reported_60_start = start;
@@ -488,6 +600,7 @@ inline void StartWatchdog() {
                           NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
                           SyncWaitsRef().load(std::memory_order_relaxed),
                           SyncPendingRef().load(std::memory_order_relaxed));
+                DumpGuestWaits();
             }
             if (tick % 2 == 0 && (frames == 0 || age_ms >= 10000)) {
                 LOG_WARNING(Render_Vulkan,
@@ -508,6 +621,9 @@ inline void StartWatchdog() {
                             NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
                             SyncWaitsRef().load(std::memory_order_relaxed),
                             SyncPendingRef().load(std::memory_order_relaxed));
+                if (frames == 0) {
+                    DumpGuestWaits();
+                }
             }
         }
     }).detach();
@@ -802,7 +918,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v0.7 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v0.8 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -1127,6 +1243,75 @@ patch(APP_FUNCTIONS,
     LOG_INFO(Service_AM, "called, uid={}", user_id.FormattedString());
     // Citron Reborn v0.7: save-data service entry naming.
     Citron::Diag::NoteSyncPending("am-ensure-save-data", m_applet->program_id, 0, 0);
+""")
+
+# --- v0.8: instrument guest waits (WaitSynchronization/vsync/present) ------
+# v0.7 device log (Thaynan, SSB Ultimate): every graphics synchronisation
+# satisfied (syncpoint guest/host to 15, NVDRV thresholds 3 and 11 served,
+# timeline wait only in the applet), no Mii/ACC/save call; Smash stops
+# after PopLaunchParameter/GetTouchScreenMode/SetPollingMode (~17.673s),
+# frames=0, acquires=0. Emboar triage: the wait is inside the guest.
+# v0.8 changes no behaviour and forces no signal: it registers every
+# unsatisfied WaitSynchronization (thread id, handles, timeout), counts
+# vsync signals and guest QueueBuffer (present) calls with first-call
+# naming, and the watchdog dumps still-active guest waits at 30s/60s and
+# on heartbeat while no frame presented. Workers stay 2, BCn per game,
+# async off. Success: name the guest wait where Smash stays.
+patch(SVC_SYNC, '#include "common/scope_exit.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/scope_exit.h"\n')
+patch(SVC_SYNC,
+      """    // Wait on the objects.
+    Result res = KSynchronizationObject::Wait(system.Kernel(), out_index, objs.data(), num_handles, timeout);
+""",
+      """    // Citron Reborn v0.8: register unsatisfied guest waits by thread/handle.
+    int citron_guest_slot = -1;
+    {
+        bool citron_any_signaled = false;
+        for (auto i = 0; i < num_handles; ++i) {
+            if (objs[i]->IsSignaled(system.Kernel())) {
+                citron_any_signaled = true;
+                break;
+            }
+        }
+        if (!citron_any_signaled && num_handles > 0) {
+            citron_guest_slot = Citron::Diag::NoteGuestWaitBegin(
+                GetCurrentThread(system.Kernel()).GetThreadId(),
+                static_cast<std::uint64_t>(handles.data()[0]),
+                num_handles > 1 ? static_cast<std::uint64_t>(handles.data()[1]) : 0,
+                num_handles, timeout_ns);
+        }
+    }
+    // Wait on the objects.
+    Result res = KSynchronizationObject::Wait(system.Kernel(), out_index, objs.data(), num_handles, timeout);
+    Citron::Diag::NoteGuestWaitEnd(citron_guest_slot, static_cast<std::int64_t>(res.raw),
+                                   out_index ? *out_index : -1);
+""")
+patch(VSYNC_MANAGER, '#include "core/hle/service/os/event.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "core/hle/service/os/event.h"\n')
+patch(VSYNC_MANAGER,
+      """void VsyncManager::SignalVsync(Kernel::KernelCore& kernel) {
+    for (auto* event : m_vsync_events) {
+""",
+      """void VsyncManager::SignalVsync(Kernel::KernelCore& kernel) {
+    // Citron Reborn v0.8: count vsync signals (first one named).
+    if (++Citron::Diag::VsyncsRef() == 1) {
+        LOG_WARNING(Render_Vulkan, "Citron diag: FIRST vsync signal events={}",
+                    m_vsync_events.size());
+    }
+    for (auto* event : m_vsync_events) {
+""")
+patch(BQ_PRODUCER, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(BQ_PRODUCER,
+      """Status BufferQueueProducer::QueueBuffer(s32 slot, const QueueBufferInput& input, QueueBufferOutput* output) {
+    s64 timestamp{};
+""",
+      """Status BufferQueueProducer::QueueBuffer(s32 slot, const QueueBufferInput& input, QueueBufferOutput* output) {
+    // Citron Reborn v0.8: count guest present (QueueBuffer) calls.
+    if (++Citron::Diag::QueueBuffersRef() == 1) {
+        LOG_WARNING(Render_Vulkan, "Citron diag: FIRST guest QueueBuffer slot={}", slot);
+    }
+    s64 timestamp{};
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
