@@ -68,6 +68,13 @@ EMULATION_FRAGMENT = (
     "src/android/app/src/main/java/dev/lemon/lemon_emu/fragments/EmulationFragment.kt"
 )
 CITRON_DIAG = "src/common/citron_diag.h"
+SYNCPOINT_MANAGER_H = "src/video_core/host1x/syncpoint_manager.h"
+SYNCPOINT_MANAGER_CPP = "src/video_core/host1x/syncpoint_manager.cpp"
+NVHOST_CTRL = "src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp"
+VK_MASTER_SEMAPHORE = "src/video_core/renderer_vulkan/vk_master_semaphore.cpp"
+VK_FENCE_MANAGER = "src/video_core/renderer_vulkan/vk_fence_manager.cpp"
+GPU_CPP = "src/video_core/gpu.cpp"
+PULLER = "src/video_core/engines/puller.cpp"
 
 # --- Identity: Citron Reborn -------------------------------------------------
 patch(GRADLE, 'applicationId = "dev.lemon.lemon_emulator"',
@@ -109,9 +116,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.6-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v0.7-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.6-mali"')
+      'versionName = "0.7-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -316,6 +323,112 @@ inline void End(const char* stage) {
     SetStage("idle");
 }
 
+// --- v0.7: synchronisation-wait registry ----------------------------------
+// v0.6 device log (Smash): 9 GPFIFO submits, queue_submits=1, acquires=0,
+// frames=0, pipelines=0, watchdog idle. The game waits for a signal that
+// never arrives. v0.7 names that signal: every fence/syncpoint wait that
+// is not already satisfied logs kind/id/expected/current, pending guest
+// actions are logged at registration, and the heartbeat/watchdog carry
+// the most recent wait with its live current value. No signal is forced.
+inline std::atomic<const char*>& SyncKindRef() {
+    static std::atomic<const char*> kind{"none"};
+    return kind;
+}
+inline std::atomic<std::uint64_t>& SyncIdRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& SyncExpectedRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::int64_t>& SyncStartMsRef() {
+    static std::atomic<std::int64_t> value{0};
+    return value;
+}
+inline std::atomic<const std::atomic<std::uint32_t>*>& SyncCurrentPtrRef() {
+    static std::atomic<const std::atomic<std::uint32_t>*> value{nullptr};
+    return value;
+}
+inline std::atomic<std::uint64_t>& SyncWaitsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& SyncPendingRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& SyncLogBudgetRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+
+inline bool SyncLogAllowed() {
+    return ++SyncLogBudgetRef() <= 512;
+}
+
+inline std::int64_t NoteSyncWait(const char* kind, std::uint64_t id, std::uint64_t expected,
+                                 const std::atomic<std::uint32_t>* current_ptr) {
+    const std::int64_t start = NowMs();
+    SyncKindRef().store(kind, std::memory_order_relaxed);
+    SyncIdRef().store(id, std::memory_order_relaxed);
+    SyncExpectedRef().store(expected, std::memory_order_relaxed);
+    SyncStartMsRef().store(start, std::memory_order_relaxed);
+    SyncCurrentPtrRef().store(current_ptr, std::memory_order_relaxed);
+    const std::uint64_t waits = ++SyncWaitsRef();
+    if (SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag SYNC WAIT kind={} id={} expected={} current={} waits={} "
+                    "gpfifo_submits={} queue_submits={} acquires={} frames={}",
+                    kind, id, expected,
+                    current_ptr ? current_ptr->load(std::memory_order_acquire) : 0, waits,
+                    SubmissionsRef().load(std::memory_order_relaxed),
+                    QueueSubmitsRef().load(std::memory_order_relaxed),
+                    AcquiresRef().load(std::memory_order_relaxed),
+                    FramesPresentedRef().load(std::memory_order_relaxed));
+    }
+    return start;
+}
+
+inline void NoteSyncWaitDone(const char* kind, std::uint64_t id, std::uint64_t expected,
+                             std::int64_t start_ms) {
+    if (SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan, "Citron diag SYNC WAIT DONE kind={} id={} expected={} age_ms={}",
+                    kind, id, expected, NowMs() - start_ms);
+    }
+}
+
+inline void NoteSyncPending(const char* kind, std::uint64_t id, std::uint64_t expected,
+                            std::uint64_t current) {
+    const std::uint64_t pending = ++SyncPendingRef();
+    SyncKindRef().store(kind, std::memory_order_relaxed);
+    SyncIdRef().store(id, std::memory_order_relaxed);
+    SyncExpectedRef().store(expected, std::memory_order_relaxed);
+    SyncStartMsRef().store(NowMs(), std::memory_order_relaxed);
+    if (SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag SYNC PENDING kind={} id={} expected={} current={} pending={} "
+                    "gpfifo_submits={} queue_submits={} acquires={} frames={}",
+                    kind, id, expected, current, pending,
+                    SubmissionsRef().load(std::memory_order_relaxed),
+                    QueueSubmitsRef().load(std::memory_order_relaxed),
+                    AcquiresRef().load(std::memory_order_relaxed),
+                    FramesPresentedRef().load(std::memory_order_relaxed));
+    }
+}
+
+inline void NoteSyncIncrement(const char* kind, std::uint64_t id, std::uint64_t new_value) {
+    if (SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan, "Citron diag SYNC INC kind={} id={} value={}", kind, id,
+                    new_value);
+    }
+}
+
+inline std::uint64_t SyncCurrentValue() {
+    const auto* ptr = SyncCurrentPtrRef().load(std::memory_order_relaxed);
+    return ptr ? ptr->load(std::memory_order_acquire) : 0;
+}
+
 inline void StartWatchdog() {
     static std::atomic<bool> started{false};
     if (started.exchange(true, std::memory_order_relaxed)) {
@@ -336,38 +449,62 @@ inline void StartWatchdog() {
                 LOG_ERROR(Render_Vulkan,
                           "Citron diag WATCHDOG 30s: stuck in stage={} age_ms={} "
                           "last_completed={} pipelines={} gpfifo_submits={} "
-                          "queue_submits={} acquires={} frames={}",
+                          "queue_submits={} acquires={} frames={} sync_kind={} sync_id={} "
+                          "sync_expected={} sync_current={} sync_age_ms={} sync_waits={} "
+                          "sync_pending={}",
                           stage, age_ms,
                           LastCompletedRef().load(std::memory_order_relaxed),
                           PipelinesCreatedRef().load(std::memory_order_relaxed),
                           SubmissionsRef().load(std::memory_order_relaxed),
                           QueueSubmitsRef().load(std::memory_order_relaxed),
-                          AcquiresRef().load(std::memory_order_relaxed), frames);
+                          AcquiresRef().load(std::memory_order_relaxed), frames,
+                          SyncKindRef().load(std::memory_order_relaxed),
+                          SyncIdRef().load(std::memory_order_relaxed),
+                          SyncExpectedRef().load(std::memory_order_relaxed), SyncCurrentValue(),
+                          NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
+                          SyncWaitsRef().load(std::memory_order_relaxed),
+                          SyncPendingRef().load(std::memory_order_relaxed));
             }
             if (age_ms >= 60000 && reported_60_start != start) {
                 reported_60_start = start;
                 LOG_ERROR(Render_Vulkan,
                           "Citron diag WATCHDOG 60s: stuck in stage={} age_ms={} "
                           "last_completed={} pipelines={} gpfifo_submits={} "
-                          "queue_submits={} acquires={} frames={}",
+                          "queue_submits={} acquires={} frames={} sync_kind={} sync_id={} "
+                          "sync_expected={} sync_current={} sync_age_ms={} sync_waits={} "
+                          "sync_pending={}",
                           stage, age_ms,
                           LastCompletedRef().load(std::memory_order_relaxed),
                           PipelinesCreatedRef().load(std::memory_order_relaxed),
                           SubmissionsRef().load(std::memory_order_relaxed),
                           QueueSubmitsRef().load(std::memory_order_relaxed),
-                          AcquiresRef().load(std::memory_order_relaxed), frames);
+                          AcquiresRef().load(std::memory_order_relaxed), frames,
+                          SyncKindRef().load(std::memory_order_relaxed),
+                          SyncIdRef().load(std::memory_order_relaxed),
+                          SyncExpectedRef().load(std::memory_order_relaxed), SyncCurrentValue(),
+                          NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
+                          SyncWaitsRef().load(std::memory_order_relaxed),
+                          SyncPendingRef().load(std::memory_order_relaxed));
             }
             if (tick % 2 == 0 && (frames == 0 || age_ms >= 10000)) {
                 LOG_WARNING(Render_Vulkan,
                             "Citron diag heartbeat: stage={} age_ms={} "
                             "last_completed={} pipelines={} gpfifo_submits={} "
-                            "queue_submits={} acquires={} frames={}",
+                            "queue_submits={} acquires={} frames={} sync_kind={} sync_id={} "
+                            "sync_expected={} sync_current={} sync_age_ms={} sync_waits={} "
+                            "sync_pending={}",
                             stage, age_ms,
                             LastCompletedRef().load(std::memory_order_relaxed),
                             PipelinesCreatedRef().load(std::memory_order_relaxed),
                             SubmissionsRef().load(std::memory_order_relaxed),
                             QueueSubmitsRef().load(std::memory_order_relaxed),
-                            AcquiresRef().load(std::memory_order_relaxed), frames);
+                            AcquiresRef().load(std::memory_order_relaxed), frames,
+                            SyncKindRef().load(std::memory_order_relaxed),
+                            SyncIdRef().load(std::memory_order_relaxed),
+                            SyncExpectedRef().load(std::memory_order_relaxed), SyncCurrentValue(),
+                            NowMs() - SyncStartMsRef().load(std::memory_order_relaxed),
+                            SyncWaitsRef().load(std::memory_order_relaxed),
+                            SyncPendingRef().load(std::memory_order_relaxed));
             }
         }
     }).detach();
@@ -662,7 +799,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v0.6 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v0.7 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -670,6 +807,276 @@ patch(EMULATION_FRAGMENT,
             }
         }
         handler.postDelayed(citronDiagRunnable, 1000)
+""")
+
+# --- v0.7: instrument synchronisation waits (signal that never arrives) ----
+# v0.6 device log (Thaynan, SSB Ultimate): watchdog idle after 9 GPFIFO
+# submits, queue_submits=1, acquires=0, frames=0, pipelines=0. Emboar
+# triage: the game waits for a synchronisation signal that never fires.
+# v0.7 changes no behaviour and forces no signal: it logs every unsatisfied
+# fence/syncpoint wait (kind/id/expected/current), every pending guest/host
+# action registration, NVDRV event waits, timeline-semaphore waits and GPU
+# sync-operation waits, so the log names exactly which signal is awaited.
+# The applet session (which works, 128/256 pipelines) is the comparison.
+# Workers stay 2, BCn per game, async off. Success: name the awaited
+# synchronisation; v0.8 tests the workaround.
+
+# Syncpoint manager: pending actions (header wrappers) + waits/increments.
+patch(SYNCPOINT_MANAGER_H, '#include "common/common_types.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/common_types.h"\n')
+patch(SYNCPOINT_MANAGER_H,
+      """    template <typename Func>
+    ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+""",
+      """    template <typename Func>
+    ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        // Citron Reborn v0.7: name pending guest syncpoint actions.
+        if (!IsReadyGuest(syncpoint_id, expected_value)) {
+            Citron::Diag::NoteSyncPending("syncpoint-guest-action", syncpoint_id, expected_value,
+                                          GetGuestSyncpointValue(syncpoint_id));
+        }
+        return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+""")
+patch(SYNCPOINT_MANAGER_H,
+      """    template <typename Func>
+    ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+""",
+      """    template <typename Func>
+    ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        // Citron Reborn v0.7: name pending host syncpoint actions.
+        if (!IsReadyHost(syncpoint_id, expected_value)) {
+            Citron::Diag::NoteSyncPending("syncpoint-host-action", syncpoint_id, expected_value,
+                                          GetHostSyncpointValue(syncpoint_id));
+        }
+        return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+""")
+patch(SYNCPOINT_MANAGER_CPP, '#include "video_core/host1x/syncpoint_manager.h"\n',
+      '#include "common/citron_diag.h"\n#include "video_core/host1x/syncpoint_manager.h"\n')
+patch(SYNCPOINT_MANAGER_CPP,
+      """void SyncpointManager::IncrementGuest(u32 syncpoint_id) {
+    Increment(syncpoints_guest[syncpoint_id], wait_guest_cv, guest_action_storage[syncpoint_id]);
+}
+
+void SyncpointManager::IncrementHost(u32 syncpoint_id) {
+    Increment(syncpoints_host[syncpoint_id], wait_host_cv, host_action_storage[syncpoint_id]);
+}
+""",
+      """void SyncpointManager::IncrementGuest(u32 syncpoint_id) {
+    Increment(syncpoints_guest[syncpoint_id], wait_guest_cv, guest_action_storage[syncpoint_id]);
+    Citron::Diag::NoteSyncIncrement("syncpoint-guest", syncpoint_id,
+                                    GetGuestSyncpointValue(syncpoint_id));
+}
+
+void SyncpointManager::IncrementHost(u32 syncpoint_id) {
+    Increment(syncpoints_host[syncpoint_id], wait_host_cv, host_action_storage[syncpoint_id]);
+    Citron::Diag::NoteSyncIncrement("syncpoint-host", syncpoint_id,
+                                    GetHostSyncpointValue(syncpoint_id));
+}
+""")
+patch(SYNCPOINT_MANAGER_CPP,
+      """void SyncpointManager::WaitGuest(u32 syncpoint_id, u32 expected_value) {
+    Wait(syncpoints_guest[syncpoint_id], wait_guest_cv, expected_value);
+}
+
+void SyncpointManager::WaitHost(u32 syncpoint_id, u32 expected_value) {
+    Wait(syncpoints_host[syncpoint_id], wait_host_cv, expected_value);
+}
+""",
+      """void SyncpointManager::WaitGuest(u32 syncpoint_id, u32 expected_value) {
+    // Citron Reborn v0.7: name unsatisfied syncpoint waits.
+    std::int64_t diag_start = 0;
+    if (!IsReadyGuest(syncpoint_id, expected_value)) {
+        diag_start = Citron::Diag::NoteSyncWait("syncpoint-guest-wait", syncpoint_id,
+                                                expected_value, &syncpoints_guest[syncpoint_id]);
+    }
+    Wait(syncpoints_guest[syncpoint_id], wait_guest_cv, expected_value);
+    if (diag_start != 0) {
+        Citron::Diag::NoteSyncWaitDone("syncpoint-guest-wait", syncpoint_id, expected_value,
+                                       diag_start);
+    }
+}
+
+void SyncpointManager::WaitHost(u32 syncpoint_id, u32 expected_value) {
+    std::int64_t diag_start = 0;
+    if (!IsReadyHost(syncpoint_id, expected_value)) {
+        diag_start = Citron::Diag::NoteSyncWait("syncpoint-host-wait", syncpoint_id,
+                                                expected_value, &syncpoints_host[syncpoint_id]);
+    }
+    Wait(syncpoints_host[syncpoint_id], wait_host_cv, expected_value);
+    if (diag_start != 0) {
+        Citron::Diag::NoteSyncWaitDone("syncpoint-host-wait", syncpoint_id, expected_value,
+                                       diag_start);
+    }
+}
+""")
+
+# NVDRV event wait ioctl: what the guest asks to wait on, with live values.
+patch(NVHOST_CTRL, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(NVHOST_CTRL,
+      """    const u32 fence_id = static_cast<u32>(params.fence.id);
+
+    if (fence_id >= MaxSyncPoints) {
+""",
+      """    const u32 fence_id = static_cast<u32>(params.fence.id);
+
+    // Citron Reborn v0.7: name every guest event wait with live values.
+    if (fence_id < MaxSyncPoints) {
+        auto& diag_syncpoints = system.Host1x().GetSyncpointManager();
+        Citron::Diag::NoteSyncPending(
+            is_allocation ? "nvdrv-event-wait-alloc" : "nvdrv-event-wait", fence_id,
+            params.fence.value, diag_syncpoints.GetHostSyncpointValue(fence_id));
+        if (Citron::Diag::SyncLogAllowed()) {
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag NVDRV event wait syncpt={} threshold={} timeout={} "
+                        "host_value={} guest_value={} is_allocation={}",
+                        fence_id, params.fence.value, params.timeout,
+                        diag_syncpoints.GetHostSyncpointValue(fence_id),
+                        diag_syncpoints.GetGuestSyncpointValue(fence_id), is_allocation);
+        }
+    }
+
+    if (fence_id >= MaxSyncPoints) {
+""")
+
+# Timeline semaphore wait (host GPU fence): tick awaited vs GPU tick.
+patch(VK_MASTER_SEMAPHORE, '#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(VK_MASTER_SEMAPHORE,
+      """    // No need to wait if the GPU is ahead of the tick
+    if (IsFree(tick)) {
+        return;
+    }
+
+    // Update the GPU tick and try again
+    Refresh();
+
+    if (IsFree(tick)) {
+        return;
+    }
+
+    // If none of the above is hit, fallback to a regular wait
+    while (!semaphore.Wait(tick)) {
+    }
+
+    Refresh();
+}
+""",
+      """    // No need to wait if the GPU is ahead of the tick
+    if (IsFree(tick)) {
+        return;
+    }
+
+    // Update the GPU tick and try again
+    Refresh();
+
+    if (IsFree(tick)) {
+        return;
+    }
+
+    // Citron Reborn v0.7: name the timeline tick being awaited.
+    const std::int64_t diag_start =
+        Citron::Diag::NoteSyncWait("vulkan-timeline-wait", tick, tick, nullptr);
+    if (Citron::Diag::SyncLogAllowed()) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag timeline wait tick={} gpu_tick={} current_tick={}", tick,
+                    gpu_tick.load(std::memory_order_acquire),
+                    current_tick.load(std::memory_order_acquire));
+    }
+    // If none of the above is hit, fallback to a regular wait
+    while (!semaphore.Wait(tick)) {
+    }
+
+    Refresh();
+    Citron::Diag::NoteSyncWaitDone("vulkan-timeline-wait", tick, tick, diag_start);
+}
+""")
+
+# Inner fence wait: scheduler tick awaited vs current tick.
+patch(VK_FENCE_MANAGER, '#include <memory>\n',
+      '#include <memory>\n\n#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(VK_FENCE_MANAGER,
+      """void InnerFence::Wait() {
+    if (is_stubbed) {
+        return;
+    }
+    scheduler.Wait(wait_tick);
+}
+""",
+      """void InnerFence::Wait() {
+    if (is_stubbed) {
+        return;
+    }
+    // Citron Reborn v0.7: name unsatisfied fence waits.
+    std::int64_t diag_start = 0;
+    if (!scheduler.IsFree(wait_tick)) {
+        diag_start = Citron::Diag::NoteSyncWait("vulkan-fence-wait", wait_tick, wait_tick, nullptr);
+        if (Citron::Diag::SyncLogAllowed()) {
+            LOG_WARNING(Render_Vulkan, "Citron diag fence wait wait_tick={} current_tick={}",
+                        wait_tick, scheduler.CurrentTick());
+        }
+    }
+    scheduler.Wait(wait_tick);
+    if (diag_start != 0) {
+        Citron::Diag::NoteSyncWaitDone("vulkan-fence-wait", wait_tick, wait_tick, diag_start);
+    }
+}
+""")
+
+# GPU sync-operation wait (host-side fence queue) + puller fence acquire.
+patch(GPU_CPP, '#include "video_core/host1x/syncpoint_manager.h"\n',
+      '#include "common/citron_diag.h"\n#include "video_core/host1x/syncpoint_manager.h"\n')
+patch(GPU_CPP,
+      """    void WaitForSyncOperation(const u64 fence) {
+        std::unique_lock lck{sync_request_mutex};
+        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+    }
+""",
+      """    void WaitForSyncOperation(const u64 fence) {
+        // Citron Reborn v0.7: name unsatisfied GPU sync-operation waits.
+        std::int64_t diag_start = 0;
+        if (CurrentSyncRequestFence() < fence) {
+            diag_start =
+                Citron::Diag::NoteSyncWait("gpu-sync-operation-wait", fence, fence, nullptr);
+            if (Citron::Diag::SyncLogAllowed()) {
+                LOG_WARNING(Render_Vulkan,
+                            "Citron diag gpu sync wait fence={} current_fence={}", fence,
+                            CurrentSyncRequestFence());
+            }
+        }
+        std::unique_lock lck{sync_request_mutex};
+        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+        if (diag_start != 0) {
+            Citron::Diag::NoteSyncWaitDone("gpu-sync-operation-wait", fence, fence, diag_start);
+        }
+    }
+""")
+patch(PULLER, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n')
+patch(PULLER,
+      """        auto& syncpoints = dma_pusher.system.GPU().Host1x().GetSyncpointManager();
+        if (!syncpoints.IsReadyGuest(regs.fence_action.syncpoint_id, regs.fence_value)) {
+            dma_pusher.rasterizer->ReleaseFences();
+        }
+""",
+      """        auto& syncpoints = dma_pusher.system.GPU().Host1x().GetSyncpointManager();
+        if (!syncpoints.IsReadyGuest(regs.fence_action.syncpoint_id, regs.fence_value)) {
+            // Citron Reborn v0.7: guest stream fence acquire not ready.
+            Citron::Diag::NoteSyncPending(
+                "puller-fence-acquire", regs.fence_action.syncpoint_id, regs.fence_value,
+                syncpoints.GetGuestSyncpointValue(regs.fence_action.syncpoint_id));
+            dma_pusher.rasterizer->ReleaseFences();
+        }
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
