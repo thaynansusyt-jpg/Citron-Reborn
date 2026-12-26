@@ -82,6 +82,7 @@ SVC_SYNC = "src/core/hle/kernel/svc/svc_synchronization.cpp"
 VSYNC_MANAGER = "src/core/hle/service/vi/vsync_manager.cpp"
 BQ_PRODUCER = "src/core/hle/service/nvnflinger/buffer_queue_producer.cpp"
 LIFECYCLE_MANAGER = "src/core/hle/service/am/lifecycle_manager.cpp"
+LIFECYCLE_MANAGER_H = "src/core/hle/service/am/lifecycle_manager.h"
 COMMON_STATE_GETTER = "src/core/hle/service/am/service/common_state_getter.cpp"
 SELF_CONTROLLER = "src/core/hle/service/am/service/self_controller.cpp"
 APPLET_CPP = "src/core/hle/service/am/applet.cpp"
@@ -128,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v0.9-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v1.0-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "0.9-mali"')
+      'versionName = "1.0-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -994,7 +995,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v0.9 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v1.0 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -1769,6 +1770,65 @@ patch(K_READABLE_EVENT,
     m_is_signaled = false;
     R_SUCCEED();
 }
+""")
+
+# --- v1.0: surgical focus re-arm workaround --------------------------------
+# v0.9 device log (Thaynan, SSB Ultimate 13.0.5 + DLC, clean game) named the
+# owner and the failure: the waited event is the AM system event of Smash
+# itself. The AM signalled focus at 15.146s, the game consumed
+# FocusStateChanged (message=15) at 15.214s and acknowledged focus
+# (ack_focus=1), turned notification off, then re-armed it
+# (SetFocusHandlingMode notify=true) at 15.237s. The lifecycle manager then
+# decided should=false/action=none -- requested focus already equals
+# acknowledged focus and m_has_focus_state_changed was already consumed --
+# so no second message was queued and thread 80 waited forever on the
+# system event (frames=0, queue_buffers=0, vsyncs counting).
+# Emboar plan: on re-arming notify=true with focus already acknowledged,
+# queue one FocusStateChanged message (set m_has_focus_state_changed, the
+# same flag PopMessageInOrderOfPriority turns into message=15 -- merely
+# signalling the event would wake the guest with no message to pop), once
+# per false->true re-arm, guarded to exactly that state: application only,
+# notification transitioning off->on, no focus change already pending, and
+# requested == acknowledged == InFocus. Every firing is logged. All v0.9
+# diagnostics stay, so the log shows the workaround firing, thread 80
+# waking, and frames/pipelines if it works -- or the next named suspect if
+# it hangs elsewhere. Workers stay 2, BCn per game, async off.
+patch(LIFECYCLE_MANAGER_H,
+      """    void SetFocusStateChangedNotificationEnabled(Kernel::KernelCore& kernel, bool enabled) {
+        m_focus_state_changed_notification_enabled = enabled;
+        this->SignalSystemEventIfNeeded(kernel);
+    }
+""",
+      """    void SetFocusStateChangedNotificationEnabled(Kernel::KernelCore& kernel, bool enabled);
+""")
+patch(LIFECYCLE_MANAGER,
+      """void LifecycleManager::PushUnorderedMessage(Kernel::KernelCore& kernel, AppletMessage message) {
+    // Citron Reborn v0.9: name AM messages pushed to the guest.
+""",
+      """void LifecycleManager::SetFocusStateChangedNotificationEnabled(Kernel::KernelCore& kernel,
+                                                               bool enabled) {
+    const bool was_enabled = m_focus_state_changed_notification_enabled;
+    m_focus_state_changed_notification_enabled = enabled;
+    // Citron Reborn v1.0: surgical focus re-arm workaround (see patch notes).
+    // The game consumed the first FocusStateChanged, acknowledged focus and
+    // re-armed notification; without a queued message it waits forever on
+    // the system event. Queue exactly one FocusStateChanged per re-arm.
+    if (enabled && !was_enabled && m_is_application && !m_has_focus_state_changed &&
+        m_requested_focus_state == FocusState::InFocus &&
+        m_acknowledged_focus_state == FocusState::InFocus) {
+        m_has_focus_state_changed = true;
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag AM FOCUS REARM workaround fired: queued FocusStateChanged "
+                    "requested_focus={} ack_focus={} system_event={:#x}",
+                    static_cast<u32>(m_requested_focus_state),
+                    static_cast<u32>(m_acknowledged_focus_state),
+                    reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+    }
+    this->SignalSystemEventIfNeeded(kernel);
+}
+
+void LifecycleManager::PushUnorderedMessage(Kernel::KernelCore& kernel, AppletMessage message) {
+    // Citron Reborn v0.9: name AM messages pushed to the guest.
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
