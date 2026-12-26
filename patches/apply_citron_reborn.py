@@ -129,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.1-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v1.2-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.1-mali"')
+      'versionName = "1.2-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -547,6 +547,70 @@ inline void DumpGuestWaits() {
               QueueBuffersRef().load(std::memory_order_relaxed),
               AcquiresRef().load(std::memory_order_relaxed),
               FramesPresentedRef().load(std::memory_order_relaxed));
+}
+
+// --- v1.2: per-thread last service call + thread-map timing ---------------
+// v1.1: all AM candidates consumed, Smash still waits on am-system-event,
+// frames=0; Pikmin 3 runs with a single focus message and its thread 80
+// waits on am-gpu-error-event while other threads present. So thread 80 is
+// probably a normal message loop and the real stall is another thread that
+// stopped before EnsureSaveData/pipelines. v1.2 records the last HLE
+// service call of every guest thread (service/function/command/time/count)
+// and the vsync hook dumps every kernel thread (state, wait reason, last
+// SVC, PC/LR, priority, core, program, last service call) at ~20s and then
+// every 30s while no frame presented (once if presenting, for comparison).
+struct ThreadServiceCall {
+    const char* service{"none"};
+    const char* function{"none"};
+    std::uint64_t command{0};
+    std::int64_t time_ms{0};
+    std::uint64_t count{0};
+};
+inline std::mutex& ThreadServiceMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+inline std::unordered_map<std::uint64_t, ThreadServiceCall>& ThreadServiceCalls() {
+    static std::unordered_map<std::uint64_t, ThreadServiceCall> calls;
+    return calls;
+}
+inline void NoteThreadServiceCall(std::uint64_t thread_id, const char* service,
+                                  const char* function, std::uint64_t command) {
+    std::lock_guard lock{ThreadServiceMutex()};
+    auto& call = ThreadServiceCalls()[thread_id];
+    call.service = service ? service : "?";
+    call.function = function ? function : "?";
+    call.command = command;
+    call.time_ms = NowMs();
+    ++call.count;
+}
+inline ThreadServiceCall LookupThreadServiceCall(std::uint64_t thread_id) {
+    std::lock_guard lock{ThreadServiceMutex()};
+    const auto it = ThreadServiceCalls().find(thread_id);
+    return it == ThreadServiceCalls().end() ? ThreadServiceCall{} : it->second;
+}
+inline bool ThreadMapDue() {
+    static std::atomic<std::int64_t> first_ms{0};
+    static std::atomic<std::int64_t> last_dump_ms{0};
+    const std::int64_t now = NowMs();
+    std::int64_t first = first_ms.load(std::memory_order_relaxed);
+    if (first == 0) {
+        first_ms.store(now, std::memory_order_relaxed);
+        return false;
+    }
+    const std::int64_t elapsed = now - first;
+    const std::int64_t last = last_dump_ms.load(std::memory_order_relaxed);
+    if (elapsed < 20000) {
+        return false;
+    }
+    if (last != 0 && elapsed - last < 30000) {
+        return false;
+    }
+    if (last != 0 && FramesPresentedRef().load(std::memory_order_relaxed) > 0) {
+        return false;
+    }
+    last_dump_ms.store(elapsed, std::memory_order_relaxed);
+    return true;
 }
 
 inline std::atomic<std::uint64_t>& SyncLogBudgetRef() {
@@ -995,7 +1059,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v1.1 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v1.2 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -1989,6 +2053,119 @@ patch(LIFECYCLE_MANAGER,
         }
     }
 """)
+
+# --- v1.2: thread map (all guest threads, last call/wait) ------------------
+# v1.1 device logs (Thaynan): Smash consumed focus x2 + all five AM
+# candidates and went back to waiting on am-system-event, frames=0, never
+# reaching EnsureSaveData/pipelines. Pikmin 3 Deluxe runs with a single
+# focus message, never re-arms, frames=42, and its thread 80 waits on
+# am-gpu-error-event while other threads present -- so Smash thread 80 is
+# probably a normal message loop and the real stall is another thread.
+# v1.2 changes no behaviour and adds no message: it records the last HLE
+# service call per guest thread at IPC dispatch, and the vsync hook dumps
+# every kernel thread (id/type/state/wait-reason/last SVC/PC/LR/priority/
+# core/program/address+condvar keys/last service call+age) at ~20s and
+# every 30s while no frame presented (once if presenting, comparison).
+# Contorno/candidatas v1.0/v1.1 mantidos; workers/BCn/async iguais.
+# Critério: nomear thread/chamada onde o Smash realmente para.
+SERVICE_CPP = "src/core/hle/service/service.cpp"
+patch(SERVICE_CPP, '#include "common/logging.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n'
+      '#include "core/hle/kernel/k_thread.h"\n')
+patch(SERVICE_CPP,
+      """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
+    handler_invoker(this, info->handler_callback, ctx);
+}
+
+void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {""",
+      """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
+    // Citron Reborn v1.2: last service call per guest thread (thread map).
+    Citron::Diag::NoteThreadServiceCall(ctx.GetThread().GetThreadId(), service_name, info->name,
+                                        static_cast<std::uint64_t>(ctx.GetCommand()));
+    handler_invoker(this, info->handler_callback, ctx);
+}
+
+void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {""")
+patch(SERVICE_CPP,
+      """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
+    handler_invoker(this, info->handler_callback, ctx);
+}
+
+Result ServiceFrameworkBase::HandleSyncRequest""",
+      """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
+    // Citron Reborn v1.2: last service call per guest thread (thread map).
+    Citron::Diag::NoteThreadServiceCall(ctx.GetThread().GetThreadId(), service_name, info->name,
+                                        static_cast<std::uint64_t>(ctx.GetCommand()));
+    handler_invoker(this, info->handler_callback, ctx);
+}
+
+Result ServiceFrameworkBase::HandleSyncRequest""")
+patch(VSYNC_MANAGER, '#include "core/hle/service/os/event.h"\n',
+      '#include "core/hle/kernel/global_scheduler_context.h"\n'
+      '#include "core/hle/kernel/k_process.h"\n'
+      '#include "core/hle/kernel/k_scheduler.h"\n'
+      '#include "core/hle/kernel/k_thread.h"\n'
+      '#include "core/hle/kernel/kernel.h"\n'
+      '#include "core/hle/service/os/event.h"\n')
+patch(VSYNC_MANAGER,
+      """    for (auto* event : m_vsync_events) {
+        event->Signal(kernel);
+    }
+}""",
+      """    // Citron Reborn v1.2: thread map dump (see patch notes). Runs under
+    // the scheduler lock, before signaling this vsync; PC/LR of a running
+    // thread may be stale, waiting threads are exact.
+    if (Citron::Diag::ThreadMapDue()) {
+        Kernel::KScopedSchedulerLock citron_lock{kernel};
+        const auto& citron_threads = kernel.GlobalSchedulerContext().GetThreadList();
+        LOG_ERROR(Render_Vulkan,
+                  "Citron diag THREAD MAP begin threads={} frames={} queue_buffers={} "
+                  "pipelines={} vsyncs={}",
+                  citron_threads.size(),
+                  Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed),
+                  Citron::Diag::QueueBuffersRef().load(std::memory_order_relaxed),
+                  Citron::Diag::PipelinesCreatedRef().load(std::memory_order_relaxed),
+                  Citron::Diag::VsyncsRef().load(std::memory_order_relaxed));
+        for (auto* citron_thread : citron_threads) {
+            if (citron_thread == nullptr) {
+                continue;
+            }
+            const auto citron_call =
+                Citron::Diag::LookupThreadServiceCall(citron_thread->GetThreadId());
+            const auto* citron_owner = citron_thread->GetOwnerProcess();
+            const auto& citron_ctx = citron_thread->GetContext();
+            LOG_ERROR(Render_Vulkan,
+                      "Citron diag THREAD id={} type={} state={} raw_state={} wait_reason={} "
+                      "svc_id={:#x} calling_svc={} pc={:#x} lr={:#x} sp={:#x} prio={} "
+                      "base_prio={} core={} current_core={} program={:#x} addr_key={:#x} "
+                      "condvar_key={:#x} cpu_time={} last_sched_tick={} sched_count={} "
+                      "suspended={} last_service={} last_function={} last_cmd={} "
+                      "last_call_age_ms={} service_calls={}",
+                      citron_thread->GetThreadId(),
+                      static_cast<std::uint32_t>(citron_thread->GetThreadType()),
+                      static_cast<std::uint32_t>(citron_thread->GetState()),
+                      static_cast<std::uint32_t>(citron_thread->GetRawState()),
+                      static_cast<std::uint32_t>(citron_thread->GetWaitReasonForDebugging()),
+                      static_cast<std::uint32_t>(citron_thread->GetSvcId()),
+                      citron_thread->IsCallingSvc(), citron_ctx.pc, citron_ctx.lr, citron_ctx.sp,
+                      citron_thread->GetPriority(), citron_thread->GetBasePriority(),
+                      citron_thread->GetActiveCore(), citron_thread->GetCurrentCore(),
+                      citron_owner ? citron_owner->GetProgramId() : 0,
+                      citron_thread->GetAddressKey().GetValue(),
+                      citron_thread->GetConditionVariableKey(), citron_thread->GetCpuTime(),
+                      citron_thread->GetLastScheduledTick(),
+                      citron_thread->GetYieldScheduleCount(), citron_thread->IsSuspended(),
+                      citron_call.service, citron_call.function, citron_call.command,
+                      citron_call.time_ms ? Citron::Diag::NowMs() - citron_call.time_ms : -1,
+                      citron_call.count);
+        }
+        LOG_ERROR(Render_Vulkan, "Citron diag THREAD MAP end");
+        Citron::Diag::DumpGuestWaits();
+    }
+    for (auto* event : m_vsync_events) {
+        event->Signal(kernel);
+    }
+}""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
