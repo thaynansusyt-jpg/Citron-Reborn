@@ -129,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.0-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v1.1-mali (workflow env still says 0.1; pin it here) -----------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.0-mali"')
+      'versionName = "1.1-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -995,7 +995,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v1.0 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v1.1 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -1829,6 +1829,165 @@ patch(LIFECYCLE_MANAGER,
 
 void LifecycleManager::PushUnorderedMessage(Kernel::KernelCore& kernel, AppletMessage message) {
     // Citron Reborn v0.9: name AM messages pushed to the guest.
+""")
+
+# --- v1.1: AM candidate messages, one at a time (Smash only) ----------------
+# v1.0 device log (Thaynan, two boots, identical): the focus re-arm
+# workaround fired, Smash consumed the second FocusStateChanged
+# (message=15) and went straight back to waiting on the same AM system
+# event, timeout infinite, frames=0, queue_buffers=0, pipelines=0. So the
+# missing message is not a second FocusStateChanged; it is another system
+# message on the same channel (or the message thread is simply parked and
+# the real stall is elsewhere -- the candidate sequence distinguishes
+# those: if every candidate is consumed and it waits again with frames
+# still 0, no AM message was the missing one).
+# Emboar plan: compare the full AM message sequence of a game that runs
+# (Sword/Brilliant Diamond/Pikmin 3 regression logs carry the same
+# PopMessage/ReceiveMessage diagnostics) with Smash, and queue the missing
+# candidates one at a time, each logged. There is no DisplayPowerState
+# AppletMessage in am_types.h, so RequestToDisplay (51) is the display
+# candidate; StartupLogoDisappeared (95) closes the sequence.
+# Mechanics: the v1.0 re-arm workaround arms stage 1 (Smash title only, so
+# the regression games see no behaviour change beyond v1.0). Each time the
+# guest pops the previous message, PopMessage queues exactly the next
+# candidate and re-signals the system event:
+#   FocusStateChanged(15, v1.0) -> OperationModeChanged(30)
+#   -> PerformanceModeChanged(31) -> Resume(16) -> RequestToDisplay(51)
+#   -> StartupLogoDisappeared(95) -> exhausted (logged).
+# Every queueing logs name/message/stage plus frames/pipelines/
+# queue_buffers counters, so the log names the consumed candidate and the
+# next wait. Workers stay 2, BCn per game, async off.
+patch(LIFECYCLE_MANAGER_H,
+      """    bool IsApplication() {
+        return m_is_application;
+    }
+""",
+      """    bool IsApplication() {
+        return m_is_application;
+    }
+
+    // Citron Reborn v1.1: AM candidate-message experiment (Smash only).
+    void SetCitronCandidateMode(bool enabled) {
+        m_citron_candidate_mode = enabled;
+    }
+""")
+patch(LIFECYCLE_MANAGER_H,
+      "    bool m_is_application{};\n",
+      """    bool m_is_application{};
+    // Citron Reborn v1.1: candidate-message stage (0 = idle/exhausted).
+    bool m_citron_candidate_mode{};
+    int m_citron_candidate_stage{};
+""")
+patch(APPLET_CPP,
+      """    Citron::Diag::NoteEventOwner(state_changed_event.GetHandle(), "am-state-changed-event",
+                                 program_id, 0);
+}
+""",
+      """    Citron::Diag::NoteEventOwner(state_changed_event.GetHandle(), "am-state-changed-event",
+                                 program_id, 0);
+    // Citron Reborn v1.1: candidate messages only for Smash Ultimate, so
+    // the regression games keep exactly the v1.0 behaviour.
+    lifecycle_manager.SetCitronCandidateMode(program_id == 0x01006A800016E000ULL);
+}
+""")
+patch(LIFECYCLE_MANAGER,
+      """        m_has_focus_state_changed = true;
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag AM FOCUS REARM workaround fired: queued FocusStateChanged "
+""",
+      """        m_has_focus_state_changed = true;
+        // Citron Reborn v1.1: arm the candidate sequence; PopMessage queues
+        // one candidate per consumed message from here.
+        if (m_citron_candidate_mode) {
+            m_citron_candidate_stage = 1;
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag AM CANDIDATE sequence armed stage=1 "
+                        "next=OperationModeChanged message=30 system_event={:#x}",
+                        reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag AM FOCUS REARM workaround fired: queued FocusStateChanged "
+""")
+patch(LIFECYCLE_MANAGER,
+      """bool LifecycleManager::PopMessage(Kernel::KernelCore& kernel, AppletMessage* out_message) {
+    const auto message = this->PopMessageInOrderOfPriority();
+    // Citron Reborn v0.9: name AM messages popped by the guest.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM PopMessage message={} is_application={} system_event={:#x}",
+                static_cast<u32>(message), m_is_application,
+                reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+    this->SignalSystemEventIfNeeded(kernel);
+""",
+      """bool LifecycleManager::PopMessage(Kernel::KernelCore& kernel, AppletMessage* out_message) {
+    const auto message = this->PopMessageInOrderOfPriority();
+    // Citron Reborn v0.9: name AM messages popped by the guest.
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag AM PopMessage message={} is_application={} system_event={:#x}",
+                static_cast<u32>(message), m_is_application,
+                reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+    this->SignalSystemEventIfNeeded(kernel);
+    // Citron Reborn v1.1: queue exactly one AM candidate message per
+    // consumed message (Smash only, armed by the v1.0 focus re-arm), so
+    // the log names each consumed candidate and the next wait. See the
+    // v1.1 note in patches/apply_citron_reborn.py.
+    if (m_citron_candidate_mode && m_citron_candidate_stage != 0) {
+        const char* citron_candidate_name = nullptr;
+        AppletMessage citron_candidate_message = AppletMessage::None;
+        if (m_citron_candidate_stage == 1 && message == AppletMessage::FocusStateChanged) {
+            m_has_operation_mode_changed = true;
+            m_operation_mode_changed_system_event.Signal(kernel);
+            citron_candidate_name = "OperationModeChanged";
+            citron_candidate_message = AppletMessage::OperationModeChanged;
+            m_citron_candidate_stage = 2;
+        } else if (m_citron_candidate_stage == 2 &&
+                   message == AppletMessage::OperationModeChanged) {
+            m_has_performance_mode_changed = true;
+            citron_candidate_name = "PerformanceModeChanged";
+            citron_candidate_message = AppletMessage::PerformanceModeChanged;
+            m_citron_candidate_stage = 3;
+        } else if (m_citron_candidate_stage == 3 &&
+                   message == AppletMessage::PerformanceModeChanged) {
+            m_has_resume = true;
+            citron_candidate_name = "Resume";
+            citron_candidate_message = AppletMessage::Resume;
+            m_citron_candidate_stage = 4;
+        } else if (m_citron_candidate_stage == 4 && message == AppletMessage::Resume) {
+            m_requested_request_to_display_state = true;
+            m_acknowledged_request_to_display_state = false;
+            citron_candidate_name = "RequestToDisplay";
+            citron_candidate_message = AppletMessage::RequestToDisplay;
+            m_citron_candidate_stage = 5;
+        } else if (m_citron_candidate_stage == 5 &&
+                   message == AppletMessage::RequestToDisplay) {
+            m_unordered_messages.push_back(AppletMessage::StartupLogoDisappeared);
+            citron_candidate_name = "StartupLogoDisappeared";
+            citron_candidate_message = AppletMessage::StartupLogoDisappeared;
+            m_citron_candidate_stage = 6;
+        } else if (m_citron_candidate_stage == 6 &&
+                   message == AppletMessage::StartupLogoDisappeared) {
+            m_citron_candidate_stage = 0;
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag AM CANDIDATE sequence exhausted: all candidates "
+                        "consumed frames={} pipelines={} queue_buffers={} "
+                        "system_event={:#x}",
+                        Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed),
+                        Citron::Diag::PipelinesCreatedRef().load(std::memory_order_relaxed),
+                        Citron::Diag::QueueBuffersRef().load(std::memory_order_relaxed),
+                        reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+        }
+        if (citron_candidate_name != nullptr) {
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag AM CANDIDATE queued name={} message={} stage={} "
+                        "frames={} pipelines={} queue_buffers={} system_event={:#x}",
+                        citron_candidate_name, static_cast<u32>(citron_candidate_message),
+                        m_citron_candidate_stage,
+                        Citron::Diag::FramesPresentedRef().load(std::memory_order_relaxed),
+                        Citron::Diag::PipelinesCreatedRef().load(std::memory_order_relaxed),
+                        Citron::Diag::QueueBuffersRef().load(std::memory_order_relaxed),
+                        reinterpret_cast<std::uintptr_t>(m_system_event.GetHandle()));
+            this->SignalSystemEventIfNeeded(kernel);
+        }
+    }
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
