@@ -129,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.3-mali internal diagnostic (not a delivery) ----------------
+# --- Version: v1.4-mali internal diagnostic (not a delivery) ----------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.3-mali"')
+      'versionName = "1.4-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -683,8 +683,9 @@ struct GuestWaitSnapshot {
     std::uint64_t handle0{0};
     std::uint64_t handle1{0};
     std::uintptr_t obj0{0};
-    const char* type0{"?"};
-    const char* owner0{"unregistered"};
+    // v1.4: inactive waits must not carry a phantom owner in the map.
+    const char* type0{"none"};
+    const char* owner0{"none"};
 };
 inline GuestWaitSnapshot LookupGuestWait(std::uint64_t thread_id) {
     GuestWaitSlot* slots = GuestWaitSlots();
@@ -746,6 +747,72 @@ inline ThreadServiceCall LookupThreadServiceCall(std::uint64_t thread_id) {
     std::lock_guard lock{ThreadServiceMutex()};
     const auto it = ThreadServiceCalls().find(thread_id);
     return it == ThreadServiceCalls().end() ? ThreadServiceCall{} : it->second;
+}
+// --- v1.4: IPC request in flight -------------------------------------------
+// v1.3 map: 10 threads wait_reason=2 (IPC) and only 2 active guest waits
+// (total 3), so the stall is service replies that never return, not AM
+// events. NoteThreadServiceCall fires at dispatch; this registry clears
+// when the handler returns, so the map can tell "handler still running"
+// from "guest never called again".
+struct IpcInFlight {
+    bool active{false};
+    const char* service{"none"};
+    const char* function{"none"};
+    std::uint64_t command{0};
+    std::int64_t start_ms{0};
+};
+inline std::unordered_map<std::uint64_t, IpcInFlight>& IpcInFlights() {
+    static std::unordered_map<std::uint64_t, IpcInFlight> flights;
+    return flights;
+}
+inline void NoteIpcBegin(std::uint64_t thread_id, const char* service, const char* function,
+                         std::uint64_t command) {
+    std::lock_guard lock{ThreadServiceMutex()};
+    IpcInFlights()[thread_id] = IpcInFlight{true, service ? service : "?",
+                                            function ? function : "?", command, NowMs()};
+}
+inline void NoteIpcEnd(std::uint64_t thread_id) {
+    IpcInFlight flight;
+    {
+        std::lock_guard lock{ThreadServiceMutex()};
+        const auto it = IpcInFlights().find(thread_id);
+        if (it == IpcInFlights().end()) {
+            return;
+        }
+        flight = it->second;
+        IpcInFlights().erase(it);
+    }
+    const std::int64_t age_ms = NowMs() - flight.start_ms;
+    if (age_ms >= 1000) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag IPC END thread={} service={} function={} cmd={} age_ms={}",
+                    thread_id, flight.service, flight.function, flight.command, age_ms);
+    }
+}
+inline IpcInFlight LookupIpcInFlight(std::uint64_t thread_id) {
+    std::lock_guard lock{ThreadServiceMutex()};
+    const auto it = IpcInFlights().find(thread_id);
+    return it == IpcInFlights().end() ? IpcInFlight{} : it->second;
+}
+inline const char* WaitReasonName(std::uint32_t reason) {
+    switch (reason) {
+    case 0:
+        return "none";
+    case 1:
+        return "sleep";
+    case 2:
+        return "ipc";
+    case 3:
+        return "synchronization";
+    case 4:
+        return "condition-var";
+    case 5:
+        return "arbitration";
+    case 6:
+        return "suspended";
+    default:
+        return "?";
+    }
 }
 inline bool ThreadMapDue() {
     static std::atomic<std::int64_t> first_ms{0};
@@ -2238,10 +2305,13 @@ patch(SERVICE_CPP,
 
 void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {""",
       """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
-    // Citron Reborn v1.2: last service call per guest thread (thread map).
+    // Citron Reborn v1.2/v1.4: last call + in-flight handler (thread map).
     Citron::Diag::NoteThreadServiceCall(ctx.GetThread().GetThreadId(), service_name, info->name,
                                         static_cast<std::uint64_t>(ctx.GetCommand()));
+    Citron::Diag::NoteIpcBegin(ctx.GetThread().GetThreadId(), service_name, info->name,
+                               static_cast<std::uint64_t>(ctx.GetCommand()));
     handler_invoker(this, info->handler_callback, ctx);
+    Citron::Diag::NoteIpcEnd(ctx.GetThread().GetThreadId());
 }
 
 void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {""")
@@ -2252,13 +2322,35 @@ patch(SERVICE_CPP,
 
 Result ServiceFrameworkBase::HandleSyncRequest""",
       """    LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
-    // Citron Reborn v1.2: last service call per guest thread (thread map).
+    // Citron Reborn v1.2/v1.4: last call + in-flight handler (thread map).
     Citron::Diag::NoteThreadServiceCall(ctx.GetThread().GetThreadId(), service_name, info->name,
                                         static_cast<std::uint64_t>(ctx.GetCommand()));
+    Citron::Diag::NoteIpcBegin(ctx.GetThread().GetThreadId(), service_name, info->name,
+                               static_cast<std::uint64_t>(ctx.GetCommand()));
     handler_invoker(this, info->handler_callback, ctx);
+    Citron::Diag::NoteIpcEnd(ctx.GetThread().GetThreadId());
 }
 
 Result ServiceFrameworkBase::HandleSyncRequest""")
+# v1.4: name service-lock contention (a handler holding LockService forever
+# queues every later request to that service behind it).
+patch(SERVICE_CPP,
+      """Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
+                                               HLERequestContext& ctx) {
+    const auto guard = LockService();
+""",
+      """Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
+                                               HLERequestContext& ctx) {
+    const std::int64_t citron_lock_start = Citron::Diag::NowMs();
+    const auto guard = LockService();
+    const std::int64_t citron_lock_age = Citron::Diag::NowMs() - citron_lock_start;
+    if (citron_lock_age >= 100) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag IPC LOCK service={} thread={} cmd={} lock_wait_ms={}",
+                    service_name, ctx.GetThread().GetThreadId(), ctx.GetCommand(),
+                    citron_lock_age);
+    }
+""")
 patch(VSYNC_MANAGER, '#include "core/hle/service/os/event.h"\n',
       '#include "core/hle/kernel/global_scheduler_context.h"\n'
       '#include "core/hle/kernel/k_process.h"\n'
@@ -2298,11 +2390,13 @@ patch(VSYNC_MANAGER,
                 citron_thread->GetYieldScheduleCount());
             const auto citron_wait =
                 Citron::Diag::LookupGuestWait(citron_thread->GetThreadId());
+            const auto citron_ipc =
+                Citron::Diag::LookupIpcInFlight(citron_thread->GetThreadId());
             const auto* citron_owner = citron_thread->GetOwnerProcess();
             const auto& citron_ctx = citron_thread->GetContext();
             LOG_ERROR(Render_Vulkan,
                       "Citron diag THREAD id={} name={} entry={:#x} creator={} started={} "
-                      "type={} state={} raw_state={} wait_reason={} "
+                      "type={} state={} raw_state={} wait_reason={} wait_reason_name={} "
                       "svc_id={} svc_id_hex={:#x} calling_svc={} pc={:#x} lr={:#x} sp={:#x} prio={} "
                       "base_prio={} core={} current_core={} program={:#x} addr_key={:#x} "
                       "condvar_key={:#x} cpu_time={} last_sched_tick={} sched_count={} "
@@ -2310,13 +2404,16 @@ patch(VSYNC_MANAGER,
                       "wait_active={} wait_age_ms={} wait_timeout_ns={} wait_num={} "
                       "wait_handle0={:#x} wait_handle1={:#x} wait_obj0={:#x} wait_type0={} "
                       "wait_owner0={} last_service={} last_function={} last_cmd={} "
-                      "last_call_age_ms={} service_calls={}",
+                      "last_call_age_ms={} service_calls={} ipc_in_flight={} ipc_service={} "
+                      "ipc_function={} ipc_cmd={} ipc_age_ms={}",
                       citron_thread->GetThreadId(), citron_info.name, citron_info.entry,
                       citron_info.creator_thread, citron_info.started,
                       static_cast<std::uint32_t>(citron_thread->GetThreadType()),
                       static_cast<std::uint32_t>(citron_thread->GetState()),
                       static_cast<std::uint32_t>(citron_thread->GetRawState()),
                       static_cast<std::uint32_t>(citron_thread->GetWaitReasonForDebugging()),
+                      Citron::Diag::WaitReasonName(static_cast<std::uint32_t>(
+                          citron_thread->GetWaitReasonForDebugging())),
                       static_cast<std::uint32_t>(citron_thread->GetSvcId()),
                       static_cast<std::uint32_t>(citron_thread->GetSvcId()),
                       citron_thread->IsCallingSvc(), citron_ctx.pc, citron_ctx.lr, citron_ctx.sp,
@@ -2333,7 +2430,9 @@ patch(VSYNC_MANAGER,
                       citron_wait.obj0, citron_wait.type0, citron_wait.owner0,
                       citron_call.service, citron_call.function, citron_call.command,
                       citron_call.time_ms ? Citron::Diag::NowMs() - citron_call.time_ms : -1,
-                      citron_call.count);
+                      citron_call.count, citron_ipc.active, citron_ipc.service,
+                      citron_ipc.function, citron_ipc.command,
+                      citron_ipc.active ? Citron::Diag::NowMs() - citron_ipc.start_ms : -1);
         }
         LOG_ERROR(Render_Vulkan, "Citron diag THREAD MAP end");
         Citron::Diag::DumpGuestWaits();
@@ -2417,8 +2516,10 @@ patch(SVC_CONDVAR,
     if (Citron::Diag::CondvarLogAllowed(citron_cv_key)) {
         LOG_WARNING(Render_Vulkan,
                     "Citron diag CONDVAR WAIT begin thread={} address={:#x} cv_key={:#x} "
-                    "tag={:#x} timeout_ns={} program={:#x}",
+                    "tag={:#x} timeout_ns={} mutex_word={:#x} cv_word={:#x} program={:#x}",
                     citron_thread, address, citron_cv_key, tag, timeout_ns,
+                    GetCurrentMemory(system.Kernel()).Read32(address),
+                    GetCurrentMemory(system.Kernel()).Read32(citron_cv_key),
                     GetCurrentProcess(system.Kernel()).GetProgramId());
     }
     const Result citron_result = GetCurrentProcess(system.Kernel())
@@ -2443,9 +2544,13 @@ patch(SVC_CONDVAR,
     if (Citron::Diag::CondvarLogAllowed(Common::AlignDown(cv_key, sizeof(u32)))) {
         LOG_WARNING(Render_Vulkan,
                     "Citron diag CONDVAR SIGNAL caller_thread={} cv_key={:#x} count={} "
-                    "program={:#x}",
+                    "cv_word={:#x} caller_pc={:#x} caller_lr={:#x} program={:#x}",
                     GetCurrentThread(system.Kernel()).GetThreadId(),
                     Common::AlignDown(cv_key, sizeof(u32)), count,
+                    GetCurrentMemory(system.Kernel())
+                        .Read32(Common::AlignDown(cv_key, sizeof(u32))),
+                    GetCurrentThread(system.Kernel()).GetContext().pc,
+                    GetCurrentThread(system.Kernel()).GetContext().lr,
                     GetCurrentProcess(system.Kernel()).GetProgramId());
     }
 """)
@@ -2523,6 +2628,23 @@ patch(SVC_THREAD,
     // Try to start the thread.
     R_TRY(thread->Run(system.Kernel()));
 """)
+
+# --- v1.4: IPC in flight + service lock + condvar words (internal) --------
+# v1.3 VSPhone log: frames=0 pipelines=3 queue_buffers=0; only 2 active
+# guest waits (total 3: thread 81 am-gpu-error, 82 am-system, the normal
+# AM message loop pair), 10 threads wait_reason=2. In Lemon's enum
+# ThreadWaitReasonForDebugging 1=Sleep 2=IPC 3=Synchronization
+# 4=ConditionVar, so the ten are waiting for HLE service replies, not AM
+# events; any alternating am-gpu/am-system owner list for them cannot come
+# from the map (inactive snapshot owner was a default) and v1.4 prints
+# wait_owner0=none for inactive waits. Condvar key signalled 231x with
+# waiters 0/1 and never unstuck the predicate. v1.4 diagnostic only:
+#  * IPC in-flight registry around every handler (HIPC+TIPC); map prints
+#    ipc_in_flight/service/function/cmd/age and wait_reason_name, handler
+#    returns >=1s log IPC END. A handler that never returns names itself.
+#  * HandleSyncRequest logs LockService waits >=100ms (service/thread/cmd).
+#  * Condvar WAIT/SIGNAL log mutex_word/cv_word and caller pc/lr.
+# Delivery still requires Smash opening 100% with screen shown.
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
