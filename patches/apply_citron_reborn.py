@@ -3058,6 +3058,11 @@ patch(VK_SWAPCHAIN,
       ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,",
       ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |\n"
       "                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,")
+patch("src/video_core/vulkan_common/vulkan_wrapper.h",
+      "    void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,\n"
+      "                         Span<VkImageSubresourceRange> ranges) {",
+      "    void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,\n"
+      "                         Span<VkImageSubresourceRange> ranges) const noexcept {")
 patch(VK_PRESENT_MANAGER, '#include "video_core/renderer_vulkan/vk_present_manager.h"\n',
       '#include "video_core/renderer_vulkan/present/util.h"\n'
       '#include "video_core/renderer_vulkan/vk_present_manager.h"\n')
