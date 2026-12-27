@@ -131,7 +131,7 @@ patch(SETTINGS,
 
 # --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.5-mali"')
+      'versionName = "1.6-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -2765,6 +2765,76 @@ patch(HARDWARE_COMPOSER_CPP,
                         layer->layer_stack_mask);
         }
 """)
+
+# --- v1.6: present-source pixel diag (internal, zero behaviour) -----------
+# v1.5 VSPhone: Smash FPS 59.5, COMPOSE 1280x720 visible alpha255
+# content_present, SHARED acquire/compose ~57fps, but image black. Stride
+# fix unstuck FPS; black origin unknown: guest framebuffer pixels zero,
+# shared opaque layer over game, accelerated texture black, or raw
+# deswizzle/format. v1.6 samples guest memory per presented layer in
+# Layer::ConfigureDraw (sparse nonzero/checksum + centre u32, capped) and
+# logs accelerated vs raw + full config. Nonzero guest + black screen =
+# present/blending/driver; zero guest = rendering/BCn/shader upstream.
+PRESENT_LAYER_CPP = "src/video_core/renderer_vulkan/present/layer.cpp"
+patch(PRESENT_LAYER_CPP, '#include "common/settings.h"\n',
+      '#include "common/logging.h"\n#include "common/settings.h"\n')
+patch(PRESENT_LAYER_CPP,
+      """    const bool use_accelerated = texture_info.has_value();
+""",
+      """    const bool use_accelerated = texture_info.has_value();
+
+    // Citron Reborn v1.6: capped present-source pixel sample per layer.
+    {
+        static u64 citron_present_calls = 0;
+        const u64 citron_call = citron_present_calls++;
+        if (citron_call < 10 || citron_call % 600 == 0) {
+            const u64 citron_size = static_cast<u64>(framebuffer.stride) *
+                                    framebuffer.height * GetBytesPerPixel(framebuffer);
+            const u8* citron_ptr =
+                device_memory.GetPointer<u8>(framebuffer.address + framebuffer.offset);
+            u32 citron_nonzero = 0;
+            u32 citron_samples = 0;
+            u64 citron_checksum = 0;
+            u32 citron_centre = 0;
+            if (citron_ptr && citron_size >= 4) {
+                const u64 citron_words = citron_size / 4;
+                const u64 citron_step = citron_words > 4096 ? citron_words / 4096 : 1;
+                const u32* citron_words_ptr = reinterpret_cast<const u32*>(citron_ptr);
+                for (u64 i = 0; i < citron_words; i += citron_step) {
+                    const u32 citron_word = citron_words_ptr[i];
+                    citron_samples++;
+                    citron_checksum += citron_word;
+                    if (citron_word != 0 && citron_word != 0xFF000000) {
+                        citron_nonzero++;
+                    }
+                }
+                citron_centre = citron_words_ptr[citron_words / 2];
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag PRESENT call={} accelerated={} addr={:#x} offset={} "
+                        "width={} height={} stride={} format={} blending={} mask={:#x} "
+                        "crop=({},{},{},{}) tex={}x{} scaled={}x{} ptr={} samples={} "
+                        "nonzero={} checksum={:#x} centre={:#010x}",
+                        citron_call, use_accelerated, framebuffer.address, framebuffer.offset,
+                        framebuffer.width, framebuffer.height, framebuffer.stride,
+                        static_cast<u32>(framebuffer.pixel_format),
+                        static_cast<u32>(framebuffer.blending), framebuffer.layer_stack_mask,
+                        framebuffer.crop_rect.left, framebuffer.crop_rect.top,
+                        framebuffer.crop_rect.right, framebuffer.crop_rect.bottom,
+                        texture_width, texture_height, scaled_width, scaled_height,
+                        citron_ptr != nullptr, citron_samples, citron_nonzero, citron_checksum,
+                        citron_centre);
+        }
+    }
+""")
+# COMPOSE: also name total stack size so a missing game layer is visible.
+patch(HARDWARE_COMPOSER_CPP,
+      '"Citron diag COMPOSE frame={} consumer_id={} z_index={} "',
+      '"Citron diag COMPOSE frame={} stack_layers={} consumer_id={} z_index={} "')
+patch(HARDWARE_COMPOSER_CPP,
+      "                        m_frame_number, consumer_id, layer->z_index,",
+      "                        m_frame_number, display.stack.layers.size(), consumer_id,\n"
+      "                        layer->z_index,")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
