@@ -3064,8 +3064,11 @@ patch("src/video_core/vulkan_common/vulkan_wrapper.h",
       "    void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,\n"
       "                         Span<VkImageSubresourceRange> ranges) const noexcept {")
 patch(VK_PRESENT_MANAGER, '#include "video_core/renderer_vulkan/vk_present_manager.h"\n',
+      '#include <array>\n#include <span>\n'
       '#include "video_core/renderer_vulkan/present/util.h"\n'
       '#include "video_core/renderer_vulkan/vk_present_manager.h"\n')
+patch(PRESENT_LAYER_CPP, '#include <variant>\n',
+      '#include <algorithm>\n#include <variant>\n')
 patch(VK_PRESENT_MANAGER,
       """    if (blit_supported) {
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
