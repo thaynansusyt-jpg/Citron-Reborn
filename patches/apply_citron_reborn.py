@@ -59,6 +59,7 @@ ONLINE = "src/android/app/src/main/java/dev/lemon/lemon_emu/online/OnlineSession
 LIBRARY = "src/android/app/src/main/java/dev/lemon/lemon_emu/ui/modern/ModernLibraryScreen.kt"
 VULKAN_DEVICE = "src/video_core/vulkan_common/vulkan_device.cpp"
 VK_TEXTURE_CACHE = "src/video_core/renderer_vulkan/vk_texture_cache.cpp"
+TEXTURE_CACHE_H = "src/video_core/texture_cache/texture_cache.h"
 VK_PIPELINE_CACHE = "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
 VK_SWAPCHAIN = "src/video_core/renderer_vulkan/vk_swapchain.cpp"
 VK_PRESENT_MANAGER = "src/video_core/renderer_vulkan/vk_present_manager.cpp"
@@ -131,7 +132,7 @@ patch(SETTINGS,
 
 # --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.8-mali"')
+      'versionName = "1.9-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -1300,7 +1301,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v1.2 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v1.9 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -3047,60 +3048,26 @@ patch(PRESENT_LAYER_CPP,
 }""")
 
 
-# --- v1.8: magenta present test + swapchain readback (internal only) -----
-# v1.7 GPU readback centre ff161616, draws huge, FPS 53.7, screen black/grey:
-# present may faithfully show uniform dark content, or present path kills
-# image. v1.8 clears swapchain magenta instead of blit/copy (internal test,
-# NOT delivery) and sampled-readbacks swapchain before Present. Magenta on
-# screen + magenta readback = present/surface innocent, content dark upstream.
-# No magenta = present/surface/format/alpha culprit.
-patch(VK_SWAPCHAIN,
-      ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,",
-      ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |\n"
-      "                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,")
-patch("src/video_core/vulkan_common/vulkan_wrapper.h",
-      "    void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,\n"
-      "                         Span<VkImageSubresourceRange> ranges) {",
-      "    void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,\n"
-      "                         Span<VkImageSubresourceRange> ranges) const noexcept {")
-patch(VK_PRESENT_MANAGER, '#include "video_core/renderer_vulkan/vk_present_manager.h"\n',
-      '#include <array>\n#include <span>\n'
-      '#include "video_core/renderer_vulkan/present/util.h"\n'
-      '#include "video_core/renderer_vulkan/vk_present_manager.h"\n')
-patch(PRESENT_LAYER_CPP, '#include <variant>\n',
-      '#include <algorithm>\n#include <variant>\n')
-patch(VK_PRESENT_MANAGER,
-      """    if (blit_supported) {
-        cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
-                         VK_FILTER_LINEAR);
-    } else {
-        cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
-    }
-
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
-                           {}, {}, post_barriers);
-""",
-      """    // Citron Reborn v1.8 internal magenta test: ignore render content.
-    const std::array citron_clear_ranges{VkImageSubresourceRange{
-        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-        .baseMipLevel = 0,
-        .levelCount = 1,
-        .baseArrayLayer = 0,
-        .layerCount = VK_REMAINING_ARRAY_LAYERS,
-    }};
-    VkClearColorValue citron_magenta{};
-    citron_magenta.float32[0] = 1.0f;
-    citron_magenta.float32[2] = 1.0f;
-    citron_magenta.float32[3] = 1.0f;
-    cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, citron_magenta,
-                           citron_clear_ranges);
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
-                           {}, {}, post_barriers);
-""")
+# --- v1.9 variante A: Smash present direto da textura renderizada -------
+# Emboar aprovou com travas. Causa: TryFindFramebufferImageView exigia
+# cpu_addr exato via page_table; no Smash o endereco apresentado
+# (address+offset) nao bate com a base da imagem renderizada, o present
+# caia no unswizzle da memoria guest zerada (preto/cinza a FPS cheio,
+# textura GPU com imagem, readback nonzero). Magenta v1.8 removido.
+# Travas do fallback (so Smash, so quando lookup exato falha):
+#  - offset respeitado: delta (cpu_addr - image.cpu_addr) so 0 ou
+#    exatamente config.offset; qualquer outro deslocamento rejeita.
+#  - tamanho exato do framebuffer e faixa guest contendo cpu_addr.
+#  - desempate deterministico, nesta ordem: inicio exato (delta 0)
+#    primeiro, menor faixa guest, modification_tick mais recente,
+#    menor image id. So o vencedor entra (tick nao sobrescreve trava).
+#  - log do fallback uma unica vez, com delta/faixa/tick.
+# Outros jogos: lookup exato inalterado.
+patch(TEXTURE_CACHE_H, "#include <limits>\n",
+      "#include <atomic>\n#include <limits>\n")
+patch(TEXTURE_CACHE_H,
+      '    // TODO: Properly implement this\n    const auto it = page_table.find(cpu_addr >> YUZU_PAGEBITS);\n    if (it == page_table.end()) {\n        return {};\n    }\n    const auto& image_map_ids = it->second;\n    boost::container::small_vector<ImageId, 4> valid_image_ids;\n    for (const ImageMapId map_id : image_map_ids) {\n        const ImageMapView& map = slot_map_views[map_id];\n        const ImageBase& image = slot_images[map.image_id];\n        if (image.cpu_addr != cpu_addr) {\n            continue;\n        }\n        if (image.image_view_ids.empty()) {\n            continue;\n        }\n        valid_image_ids.push_back(map.image_id);\n    }\n\n',
+      "    // TODO: Properly implement this\n    const auto it = page_table.find(cpu_addr >> YUZU_PAGEBITS);\n    boost::container::small_vector<ImageId, 4> valid_image_ids;\n    if (it != page_table.end()) {\n        const auto& image_map_ids = it->second;\n        for (const ImageMapId map_id : image_map_ids) {\n            const ImageMapView& map = slot_map_views[map_id];\n            const ImageBase& image = slot_images[map.image_id];\n            if (image.cpu_addr != cpu_addr) {\n                continue;\n            }\n            if (image.image_view_ids.empty()) {\n                continue;\n            }\n            valid_image_ids.push_back(map.image_id);\n        }\n    }\n\n    // Citron Reborn v1.9 variante A (Smash only, guards in patch notes):\n    // present the rendered texture directly when the exact lookup misses.\n    if (valid_image_ids.empty() &&\n        Settings::GetCurrentProgramID() == 0x01006A800016E000ULL) {\n        bool have_best = false;\n        bool best_exact_start = false;\n        u64 best_range = 0;\n        u64 best_tick = 0;\n        u64 best_delta = 0;\n        ImageId best_id{};\n        for (auto [image_id, image] : slot_images) {\n            if (image->image_view_ids.empty()) {\n                continue;\n            }\n            if (image->info.size.width != config.width ||\n                image->info.size.height != config.height) {\n                continue;\n            }\n            if (cpu_addr < image->cpu_addr || cpu_addr >= image->cpu_addr_end) {\n                continue;\n            }\n            const u64 delta = static_cast<u64>(cpu_addr - image->cpu_addr);\n            if (delta != 0 && delta != config.offset) {\n                continue;\n            }\n            const bool exact_start = delta == 0;\n            const u64 range =\n                static_cast<u64>(image->cpu_addr_end - image->cpu_addr);\n            const u64 tick = image->modification_tick;\n            const bool better =\n                !have_best || (exact_start != best_exact_start ? exact_start\n                              : range != best_range        ? range < best_range\n                              : tick != best_tick          ? tick > best_tick\n                                                           : image_id.index < best_id.index);\n            if (better) {\n                have_best = true;\n                best_exact_start = exact_start;\n                best_range = range;\n                best_tick = tick;\n                best_delta = delta;\n                best_id = image_id;\n            }\n        }\n        if (have_best) {\n            static std::atomic<bool> citron_fallback_logged{false};\n            if (!citron_fallback_logged.exchange(true)) {\n                LOG_WARNING(HW_GPU,\n                            \"Citron variante A fallback: cpu_addr={:#x} offset={} \"\n                            \"delta={} exact_start={} range={} tick={} size={}x{}\",\n                            cpu_addr, config.offset, best_delta, best_exact_start,\n                            best_range, best_tick, config.width, config.height);\n            }\n            valid_image_ids.push_back(best_id);\n        }\n    }\n    if (valid_image_ids.empty()) {\n        return {};\n    }\n\n")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
