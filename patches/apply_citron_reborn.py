@@ -3085,17 +3085,6 @@ patch(VK_PRESENT_MANAGER,
                            {}, {}, post_barriers);
 """,
       """    // Citron Reborn v1.8 internal magenta test: ignore render content.
-    static u64 citron_magenta_calls = 0;
-    const u64 citron_magenta_call = citron_magenta_calls++;
-    const bool citron_sample_swapchain =
-        citron_magenta_call < 10 || citron_magenta_call % 600 == 0;
-    vk::Buffer citron_swap_buffer;
-    if (citron_sample_swapchain) {
-        citron_swap_buffer = CreateWrappedBuffer(
-            memory_allocator,
-            static_cast<VkDeviceSize>(extent.width) * extent.height * 4,
-            MemoryUsage::Download);
-    }
     const std::array citron_clear_ranges{VkImageSubresourceRange{
         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .baseMipLevel = 0,
@@ -3105,104 +3094,12 @@ patch(VK_PRESENT_MANAGER,
     }};
     VkClearColorValue citron_magenta{};
     citron_magenta.float32[0] = 1.0f;
-    citron_magenta.float32[1] = 0.0f;
     citron_magenta.float32[2] = 1.0f;
     citron_magenta.float32[3] = 1.0f;
     cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, citron_magenta,
                            citron_clear_ranges);
-    if (citron_sample_swapchain && citron_swap_buffer) {
-        const std::array citron_to_src{VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = citron_clear_ranges[0],
-        }};
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               {}, {}, {}, citron_to_src);
-        const VkBufferImageCopy citron_copy{
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                 .mipLevel = 0,
-                                 .baseArrayLayer = 0,
-                                 .layerCount = 1},
-            .imageOffset = {.x = 0, .y = 0, .z = 0},
-            .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
-        };
-        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                 *citron_swap_buffer, citron_copy);
-        const std::array citron_to_present{VkImageMemoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = citron_clear_ranges[0],
-        }};
-        const std::array citron_frame_back{post_barriers[1]};
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {},
-                               citron_to_present);
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {},
-                               citron_frame_back);
-    } else {
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {}, post_barriers);
-    }
-""")
-patch(VK_PRESENT_MANAGER,
-      """    // Present
-    swapchain.Present(render_semaphore);
-""",
-      """    if (citron_sample_swapchain && citron_swap_buffer) {
-        frame->present_done.Wait();
-        citron_swap_buffer.Invalidate();
-        const std::span<const u8> citron_mapped = citron_swap_buffer.Mapped();
-        const u64 citron_words_total = citron_mapped.size() / 4;
-        u32 citron_nonzero = 0;
-        u32 citron_magenta_samples = 0;
-        u32 citron_samples = 0;
-        u64 citron_checksum = 0;
-        u32 citron_centre = 0;
-        if (citron_words_total > 0) {
-            const u32* citron_wp = reinterpret_cast<const u32*>(citron_mapped.data());
-            const u64 citron_step = citron_words_total > 4096 ? citron_words_total / 4096 : 1;
-            for (u64 i = 0; i < citron_words_total; i += citron_step) {
-                const u32 citron_word = citron_wp[i];
-                citron_samples++;
-                citron_checksum += citron_word;
-                if (citron_word != 0 && citron_word != 0xFF000000) {
-                    citron_nonzero++;
-                }
-                if (citron_word == 0xFFFF00FF || citron_word == 0xFF00FFFF) {
-                    citron_magenta_samples++;
-                }
-            }
-            citron_centre = citron_wp[citron_words_total / 2];
-        }
-        LOG_WARNING(Render_Vulkan,
-                    "Citron diag MAGENTA_SWAPCHAIN call={} extent={}x{} format={} "
-                    "samples={} nonzero={} magenta_samples={} checksum={:#x} "
-                    "centre={:#010x}",
-                    citron_magenta_call, extent.width, extent.height,
-                    static_cast<u32>(swapchain.GetImageFormat()), citron_samples,
-                    citron_nonzero, citron_magenta_samples, citron_checksum, citron_centre);
-    }
-
-    // Present
-    swapchain.Present(render_semaphore);
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
+                           {}, {}, post_barriers);
 """)
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
