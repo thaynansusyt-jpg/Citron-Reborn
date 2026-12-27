@@ -131,7 +131,7 @@ patch(SETTINGS,
 
 # --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.7-mali"')
+      'versionName = "1.8-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -2982,6 +2982,12 @@ patch(PRESENT_LAYER_CPP,
             u32 citron_gpu_samples = 0;
             u64 citron_gpu_checksum = 0;
             u32 citron_gpu_centre = 0;
+            u32 citron_dark161616 = 0;
+            u32 citron_black = 0;
+            u32 citron_min_ch = 255;
+            u32 citron_max_ch = 0;
+            bool citron_seen[4096]{};
+            u32 citron_unique_buckets = 0;
             if (citron_words_total > 0) {
                 const u32* citron_wp = reinterpret_cast<const u32*>(citron_mapped.data());
                 const u64 citron_step = citron_words_total > 4096 ? citron_words_total / 4096 : 1;
@@ -2992,6 +2998,24 @@ patch(PRESENT_LAYER_CPP,
                     if (citron_word != 0 && citron_word != 0xFF000000) {
                         citron_gpu_nonzero++;
                     }
+                    if (citron_word == 0xFF161616 || citron_word == 0x161616FF) {
+                        citron_dark161616++;
+                    }
+                    if (citron_word == 0 || citron_word == 0xFF000000 ||
+                        citron_word == 0x000000FF) {
+                        citron_black++;
+                    }
+                    for (u32 citron_ch = 0; citron_ch < 3; citron_ch++) {
+                        const u32 citron_v = (citron_word >> (citron_ch * 8)) & 0xFF;
+                        citron_min_ch = std::min(citron_min_ch, citron_v);
+                        citron_max_ch = std::max(citron_max_ch, citron_v);
+                    }
+                    const u32 citron_bucket =
+                        ((citron_word ^ (citron_word >> 16)) * 2654435761u) >> 20;
+                    if (!citron_seen[citron_bucket]) {
+                        citron_seen[citron_bucket] = true;
+                        citron_unique_buckets++;
+                    }
                 }
                 citron_gpu_centre = citron_wp[citron_words_total / 2];
             }
@@ -2999,7 +3023,8 @@ patch(PRESENT_LAYER_CPP,
                         "Citron diag READBACK call={} accelerated={} extent={}x{} "
                         "guest_format={} swizzle=({},{},{},{}) layout=GENERAL "
                         "gpu_nonzero={} gpu_samples={} gpu_checksum={:#x} "
-                        "gpu_centre={:#010x} draws={} clears={} blits={} "
+                        "gpu_centre={:#010x} dark161616={} black={} min_ch={} "
+                        "max_ch={} unique_buckets={} draws={} clears={} blits={} "
                         "shader_errors={} pipelines={} bcn_astc_setting={} driver={}",
                         citron_rb, use_accelerated, scaled_width, scaled_height,
                         texture_info ? texture_info->guest_format : 0,
@@ -3008,6 +3033,8 @@ patch(PRESENT_LAYER_CPP,
                         texture_info ? texture_info->swizzle_b : 0,
                         texture_info ? texture_info->swizzle_a : 0, citron_gpu_nonzero,
                         citron_gpu_samples, citron_gpu_checksum, citron_gpu_centre,
+                        citron_dark161616, citron_black, citron_min_ch, citron_max_ch,
+                        citron_unique_buckets,
                         Citron::Diag::DrawsRef().load(std::memory_order_relaxed),
                         Citron::Diag::ClearsRef().load(std::memory_order_relaxed),
                         Citron::Diag::BlitsRef().load(std::memory_order_relaxed),
@@ -3018,6 +3045,157 @@ patch(PRESENT_LAYER_CPP,
         }
     }
 }""")
+
+
+# --- v1.8: magenta present test + swapchain readback (internal only) -----
+# v1.7 GPU readback centre ff161616, draws huge, FPS 53.7, screen black/grey:
+# present may faithfully show uniform dark content, or present path kills
+# image. v1.8 clears swapchain magenta instead of blit/copy (internal test,
+# NOT delivery) and sampled-readbacks swapchain before Present. Magenta on
+# screen + magenta readback = present/surface innocent, content dark upstream.
+# No magenta = present/surface/format/alpha culprit.
+patch(VK_SWAPCHAIN,
+      ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,",
+      ".imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |\n"
+      "                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,")
+patch(VK_PRESENT_MANAGER, '#include "video_core/renderer_vulkan/vk_present_manager.h"\n',
+      '#include "video_core/renderer_vulkan/present/util.h"\n'
+      '#include "video_core/renderer_vulkan/vk_present_manager.h"\n')
+patch(VK_PRESENT_MANAGER,
+      """    if (blit_supported) {
+        cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
+                         VK_FILTER_LINEAR);
+    } else {
+        cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
+    }
+
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {},
+                           {}, {}, post_barriers);
+""",
+      """    // Citron Reborn v1.8 internal magenta test: ignore render content.
+    static u64 citron_magenta_calls = 0;
+    const u64 citron_magenta_call = citron_magenta_calls++;
+    const bool citron_sample_swapchain =
+        citron_magenta_call < 10 || citron_magenta_call % 600 == 0;
+    vk::Buffer citron_swap_buffer;
+    if (citron_sample_swapchain) {
+        citron_swap_buffer = CreateWrappedBuffer(
+            memory_allocator,
+            static_cast<VkDeviceSize>(extent.width) * extent.height * 4,
+            MemoryUsage::Download);
+    }
+    const std::array citron_clear_ranges{VkImageSubresourceRange{
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    }};
+    VkClearColorValue citron_magenta{};
+    citron_magenta.float32[0] = 1.0f;
+    citron_magenta.float32[1] = 0.0f;
+    citron_magenta.float32[2] = 1.0f;
+    citron_magenta.float32[3] = 1.0f;
+    cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, citron_magenta,
+                           citron_clear_ranges);
+    if (citron_sample_swapchain && citron_swap_buffer) {
+        const std::array citron_to_src{VkImageMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = citron_clear_ranges[0],
+        }};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               {}, {}, {}, citron_to_src);
+        const VkBufferImageCopy citron_copy{
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                 .mipLevel = 0,
+                                 .baseArrayLayer = 0,
+                                 .layerCount = 1},
+            .imageOffset = {.x = 0, .y = 0, .z = 0},
+            .imageExtent = {.width = extent.width, .height = extent.height, .depth = 1},
+        };
+        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 *citron_swap_buffer, citron_copy);
+        const std::array citron_to_present{VkImageMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = citron_clear_ranges[0],
+        }};
+        const std::array citron_frame_back{post_barriers[1]};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {},
+                               citron_to_present);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {},
+                               citron_frame_back);
+    } else {
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, {}, {}, {}, post_barriers);
+    }
+""")
+patch(VK_PRESENT_MANAGER,
+      """    // Present
+    swapchain.Present(render_semaphore);
+""",
+      """    if (citron_sample_swapchain && citron_swap_buffer) {
+        frame->present_done.Wait();
+        citron_swap_buffer.Invalidate();
+        const std::span<const u8> citron_mapped = citron_swap_buffer.Mapped();
+        const u64 citron_words_total = citron_mapped.size() / 4;
+        u32 citron_nonzero = 0;
+        u32 citron_magenta_samples = 0;
+        u32 citron_samples = 0;
+        u64 citron_checksum = 0;
+        u32 citron_centre = 0;
+        if (citron_words_total > 0) {
+            const u32* citron_wp = reinterpret_cast<const u32*>(citron_mapped.data());
+            const u64 citron_step = citron_words_total > 4096 ? citron_words_total / 4096 : 1;
+            for (u64 i = 0; i < citron_words_total; i += citron_step) {
+                const u32 citron_word = citron_wp[i];
+                citron_samples++;
+                citron_checksum += citron_word;
+                if (citron_word != 0 && citron_word != 0xFF000000) {
+                    citron_nonzero++;
+                }
+                if (citron_word == 0xFFFF00FF || citron_word == 0xFF00FFFF) {
+                    citron_magenta_samples++;
+                }
+            }
+            citron_centre = citron_wp[citron_words_total / 2];
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag MAGENTA_SWAPCHAIN call={} extent={}x{} format={} "
+                    "samples={} nonzero={} magenta_samples={} checksum={:#x} "
+                    "centre={:#010x}",
+                    citron_magenta_call, extent.width, extent.height,
+                    static_cast<u32>(swapchain.GetImageFormat()), citron_samples,
+                    citron_nonzero, citron_magenta_samples, citron_checksum, citron_centre);
+    }
+
+    // Present
+    swapchain.Present(render_semaphore);
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
