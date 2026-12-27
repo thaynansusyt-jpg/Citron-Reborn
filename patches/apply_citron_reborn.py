@@ -129,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.4-mali internal diagnostic (not a delivery) ----------------
+# --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.4-mali"')
+      'versionName = "1.5-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -2645,6 +2645,126 @@ patch(SVC_THREAD,
 #  * HandleSyncRequest logs LockService waits >=100ms (service/thread/cmd).
 #  * Condvar WAIT/SIGNAL log mutex_word/cv_word and caller pc/lr.
 # Delivery still requires Smash opening 100% with screen shown.
+
+# --- v1.5: shared framebuffer stride in pixels + compose diag (internal) ---
+# v1.4 VSPhone log: Smash presents (frames/queue_buffers 12438, pipelines
+# 302) but screen black, FPS 0; no IPC in flight, no service lock. The
+# shared-buffer layer is created via CreateStrayLayer and can sit opaque
+# over the game. MakeGraphicBuffer set stride to
+# SharedBufferBlockLinearStride (1280*4=5120, bytes), while the rest of
+# Lemon treats FramebufferConfig/HwcLayer stride as pixels
+# (AccelerateDisplay pixel_stride, Layer::GetSizeInBytes =
+# stride*height*bpp): size quadruples, texture lookup misses and the raw
+# deswizzle reads past the slot, producing black. v1.5 single behaviour
+# change: stride = SharedBufferWidth (1280 pixels). Capped COMPOSE/SHARED
+# logs name which layer is black if it stays black. Internal test only;
+# delivery still requires Smash image visible, FPS > 0, screen shown.
+SHARED_BUFFER_CPP = "src/core/hle/service/vi/shared_buffer_manager.cpp"
+patch(SHARED_BUFFER_CPP,
+      "    buffer->stride = SharedBufferBlockLinearStride;\n",
+      "    // Citron Reborn v1.5: stride in pixels, not bytes (see patch notes).\n"
+      "    buffer->stride = SharedBufferWidth;\n")
+patch(SHARED_BUFFER_CPP,
+      """        // Assign outputs.
+        *out_buffer_id = m_buffer_id;
+        *out_layer_handle = session.layer_id;
+""",
+      """        // Assign outputs.
+        *out_buffer_id = m_buffer_id;
+        *out_layer_handle = session.layer_id;
+        LOG_WARNING(Service_VI,
+                    "Citron diag SHARED CreateSession layer_id={} display_id={} "
+                    "enable_blending={} slot_base={} buffer_id={}",
+                    session.layer_id, display_id, enable_blending,
+                    session.presentation_slot_base, m_buffer_id);
+""")
+patch(SHARED_BUFFER_CPP,
+      """        *out_target_slot = static_cast<s64>(
+            GetPresentationSlot(session->presentation_slot_base, static_cast<u32>(slot)));
+    }
+""",
+      """        *out_target_slot = static_cast<s64>(
+            GetPresentationSlot(session->presentation_slot_base, static_cast<u32>(slot)));
+    }
+    {
+        static int citron_shared_acquire_logs = 0;
+        if (citron_shared_acquire_logs < 32) {
+            citron_shared_acquire_logs++;
+            LOG_WARNING(Service_VI,
+                        "Citron diag SHARED Acquire layer_id={} producer_slot={} "
+                        "target_slot={}",
+                        layer_id, slot, *out_target_slot);
+        }
+    }
+""")
+patch(SHARED_BUFFER_CPP,
+      """    R_UNLESS(producer->QueueBuffer(producer_slot, input, std::addressof(output)) ==
+                 android::Status::NoError,
+             VI::ResultOperationFailed);
+
+    // We succeeded.
+    R_SUCCEED();
+}
+
+Result SharedBufferManager::CancelSharedFrameBuffer""",
+      """    R_UNLESS(producer->QueueBuffer(producer_slot, input, std::addressof(output)) ==
+                 android::Status::NoError,
+             VI::ResultOperationFailed);
+
+    {
+        static int citron_shared_present_logs = 0;
+        if (citron_shared_present_logs < 32) {
+            citron_shared_present_logs++;
+            LOG_WARNING(Service_VI,
+                        "Citron diag SHARED Present layer_id={} slot={} "
+                        "producer_slot={} transform={} swap_interval={}",
+                        layer_id, slot, producer_slot, transform, swap_interval);
+        }
+    }
+    // We succeeded.
+    R_SUCCEED();
+}
+
+Result SharedBufferManager::CancelSharedFrameBuffer""")
+patch(SHARED_BUFFER_CPP,
+      """    // Cancel.
+    producer->CancelBuffer(producer_slot, android::Fence::NoFence());
+""",
+      """    // Cancel.
+    producer->CancelBuffer(producer_slot, android::Fence::NoFence());
+    LOG_WARNING(Service_VI, "Citron diag SHARED Cancel layer_id={} slot={} producer_slot={}",
+                layer_id, slot, producer_slot);
+""")
+HARDWARE_COMPOSER_CPP = "src/core/hle/service/nvnflinger/hardware_composer.cpp"
+patch(HARDWARE_COMPOSER_CPP, '#include <optional>\n',
+      '#include <optional>\n\n#include "common/logging.h"\n')
+patch(HARDWARE_COMPOSER_CPP,
+      """        const auto& buffer = m_framebuffers[consumer_id];
+        const auto& item = buffer.item;
+        const auto& igbp_buffer = *item.graphic_buffer;
+""",
+      """        const auto& buffer = m_framebuffers[consumer_id];
+        const auto& item = buffer.item;
+        const auto& igbp_buffer = *item.graphic_buffer;
+
+        // Citron Reborn v1.5: capped layer-stack dump (first frames, then
+        // every 600) naming which layer could cover the game black.
+        if (m_frame_number < 5 || m_frame_number % 600 == 0) {
+            LOG_WARNING(Service_Nvnflinger,
+                        "Citron diag COMPOSE frame={} consumer_id={} z_index={} "
+                        "blending={:#x} visible={} is_overlay={} buffer_handle={} "
+                        "offset={} format={} width={} height={} stride={} "
+                        "crop=({},{},{},{}) transform={} layer_stack_mask={:#x}",
+                        m_frame_number, consumer_id, layer->z_index,
+                        static_cast<u32>(layer->blending), layer->visible, layer->is_overlay,
+                        igbp_buffer.BufferId(), igbp_buffer.Offset(),
+                        static_cast<u32>(igbp_buffer.ExternalFormat()), igbp_buffer.Width(),
+                        igbp_buffer.Height(), igbp_buffer.Stride(), item.crop.left,
+                        item.crop.top, item.crop.right, item.crop.bottom,
+                        static_cast<u32>(item.transform),
+                        layer->layer_stack_mask);
+        }
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
