@@ -129,9 +129,9 @@ patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.2-mali (workflow env still says 0.1; pin it here) -----------
+# --- Version: v1.3-mali internal diagnostic (not a delivery) ----------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.2-mali"')
+      'versionName = "1.3-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -266,9 +266,13 @@ write_new_file(CITRON_DIAG, '''// SPDX-License-Identifier: GPL-3.0-or-later
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -414,6 +418,21 @@ inline std::unordered_map<std::uintptr_t, EventOwner>& EventOwners() {
     static std::unordered_map<std::uintptr_t, EventOwner> owners;
     return owners;
 }
+inline const char* InternEventName(const std::string& name) {
+    // v1.3: service event names are dynamic strings; intern them so the
+    // const char* owner registry stays valid for the process lifetime.
+    static std::deque<std::string> pool;
+    static std::unordered_map<std::string, const char*> interned;
+    std::lock_guard lock{EventOwnersMutex()};
+    const auto it = interned.find(name);
+    if (it != interned.end()) {
+        return it->second;
+    }
+    pool.push_back(name);
+    const char* stable = pool.back().c_str();
+    interned.emplace(pool.back(), stable);
+    return stable;
+}
 inline void NoteEventOwner(const void* readable_event, const char* name,
                            std::uint64_t program_id, std::uint64_t applet_id) {
     if (readable_event == nullptr) {
@@ -427,6 +446,10 @@ inline void NoteEventOwner(const void* readable_event, const char* name,
     LOG_WARNING(Render_Vulkan,
                 "Citron diag EVENT OWNER ptr={:#x} name={} program_id={:#x} applet_id={}",
                 ptr, name, program_id, applet_id);
+}
+inline void NoteEventOwner(const void* readable_event, const std::string& name,
+                           std::uint64_t program_id, std::uint64_t applet_id) {
+    NoteEventOwner(readable_event, InternEventName(name), program_id, applet_id);
 }
 inline EventOwner LookupEventOwner(const void* readable_event) {
     if (readable_event == nullptr) {
@@ -443,12 +466,22 @@ inline std::atomic<std::uint64_t>& EventTransitionBudgetRef() {
 }
 // AM-owned transitions always log (few, decisive); everything else is
 // capped so a 60 Hz vsync event cannot flood the log.
-inline bool EventTransitionLogAllowed(const char* owner_name) {
+inline bool EventTransitionLogAllowed(const char* owner_name, const void* readable_event = nullptr) {
     if (owner_name != nullptr && owner_name[0] == 'a' && owner_name[1] == 'm' &&
         owner_name[2] == '-') {
         return true;
     }
-    return ++EventTransitionBudgetRef() <= 512;
+    // v1.3: per-handle cap, so one 60 Hz vsync/audren event cannot eat the
+    // whole budget and hide the decisive transition of another event.
+    static std::unordered_map<std::uintptr_t, std::uint64_t> per_ptr;
+    const auto ptr = reinterpret_cast<std::uintptr_t>(readable_event);
+    {
+        std::lock_guard lock{EventOwnersMutex()};
+        if (++per_ptr[ptr] > 64) {
+            return false;
+        }
+    }
+    return ++EventTransitionBudgetRef() <= 4096;
 }
 struct GuestWaitSlot {
     std::atomic<bool> active{false};
@@ -547,6 +580,131 @@ inline void DumpGuestWaits() {
               QueueBuffersRef().load(std::memory_order_relaxed),
               AcquiresRef().load(std::memory_order_relaxed),
               FramesPresentedRef().load(std::memory_order_relaxed));
+}
+
+// --- v1.3: thread registry, map deltas, condvar budget --------------------
+// Guest thread names are set by the guest in its own memory and are not in
+// KThread; the registry names threads by creation site/entry instead, which
+// is enough to tell main/user/service threads apart in the map.
+struct ThreadInfo {
+    std::string name{"unregistered"};
+    std::uint64_t entry{0};
+    std::uint64_t arg{0};
+    std::int64_t priority{0};
+    std::int64_t core{0};
+    std::uint64_t creator_thread{0};
+    std::uint64_t program_id{0};
+    bool started{false};
+};
+inline std::mutex& ThreadInfoMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+inline std::unordered_map<std::uint64_t, ThreadInfo>& ThreadInfos() {
+    static std::unordered_map<std::uint64_t, ThreadInfo> infos;
+    return infos;
+}
+inline void NoteThreadCreated(std::uint64_t thread_id, const std::string& name,
+                              std::uint64_t entry, std::uint64_t arg, std::int64_t priority,
+                              std::int64_t core, std::uint64_t creator_thread,
+                              std::uint64_t program_id) {
+    {
+        std::lock_guard lock{ThreadInfoMutex()};
+        ThreadInfos()[thread_id] =
+            ThreadInfo{name, entry, arg, priority, core, creator_thread, program_id, false};
+    }
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag THREAD CREATE id={} name={} entry={:#x} arg={:#x} prio={} "
+                "core={} creator={} program={:#x}",
+                thread_id, name, entry, arg, priority, core, creator_thread, program_id);
+}
+inline void NoteThreadStarted(std::uint64_t thread_id) {
+    ThreadInfo info;
+    {
+        std::lock_guard lock{ThreadInfoMutex()};
+        auto& stored = ThreadInfos()[thread_id];
+        stored.started = true;
+        info = stored;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "Citron diag THREAD START id={} name={} entry={:#x} prio={} core={} "
+                "creator={} program={:#x}",
+                thread_id, info.name, info.entry, info.priority, info.core,
+                info.creator_thread, info.program_id);
+}
+inline ThreadInfo LookupThreadInfo(std::uint64_t thread_id) {
+    std::lock_guard lock{ThreadInfoMutex()};
+    const auto it = ThreadInfos().find(thread_id);
+    return it == ThreadInfos().end() ? ThreadInfo{} : it->second;
+}
+struct ThreadMapDelta {
+    std::int64_t cpu_time{0};
+    std::int64_t sched_count{0};
+    bool first{true};
+};
+inline ThreadMapDelta NoteThreadMapSample(std::uint64_t thread_id, std::int64_t cpu_time,
+                                          std::int64_t sched_count) {
+    static std::unordered_map<std::uint64_t, std::pair<std::int64_t, std::int64_t>> previous;
+    std::lock_guard lock{ThreadInfoMutex()};
+    const auto it = previous.find(thread_id);
+    ThreadMapDelta delta;
+    if (it != previous.end()) {
+        delta.cpu_time = cpu_time - it->second.first;
+        delta.sched_count = sched_count - it->second.second;
+        delta.first = false;
+    }
+    previous[thread_id] = {cpu_time, sched_count};
+    return delta;
+}
+inline bool CondvarLogAllowed(std::uint64_t cv_key) {
+    static std::unordered_map<std::uint64_t, std::uint64_t> per_key;
+    static std::atomic<std::uint64_t> total{0};
+    {
+        std::lock_guard lock{ThreadInfoMutex()};
+        if (++per_key[cv_key] > 128) {
+            return false;
+        }
+    }
+    return ++total <= 4096;
+}
+inline bool GuestWaitResolveLogAllowed(std::uint64_t thread_id, std::int64_t timeout_ns) {
+    if (timeout_ns < 0 || timeout_ns > 1000000000LL) {
+        return true;
+    }
+    static std::unordered_map<std::uint64_t, std::uint64_t> per_thread;
+    std::lock_guard lock{ThreadInfoMutex()};
+    return ++per_thread[thread_id] <= 32;
+}
+struct GuestWaitSnapshot {
+    bool active{false};
+    std::int64_t age_ms{-1};
+    std::int64_t timeout_ns{0};
+    std::int64_t num_handles{0};
+    std::uint64_t handle0{0};
+    std::uint64_t handle1{0};
+    std::uintptr_t obj0{0};
+    const char* type0{"?"};
+    const char* owner0{"unregistered"};
+};
+inline GuestWaitSnapshot LookupGuestWait(std::uint64_t thread_id) {
+    GuestWaitSlot* slots = GuestWaitSlots();
+    for (int i = 0; i < 64; ++i) {
+        if (slots[i].active.load(std::memory_order_relaxed) &&
+            slots[i].thread_id.load(std::memory_order_relaxed) == thread_id) {
+            GuestWaitSnapshot snap;
+            snap.active = true;
+            snap.age_ms = NowMs() - slots[i].start_ms.load(std::memory_order_relaxed);
+            snap.timeout_ns = slots[i].timeout_ns.load(std::memory_order_relaxed);
+            snap.num_handles = slots[i].num_handles.load(std::memory_order_relaxed);
+            snap.handle0 = slots[i].handle0.load(std::memory_order_relaxed);
+            snap.handle1 = slots[i].handle1.load(std::memory_order_relaxed);
+            snap.obj0 = slots[i].obj0.load(std::memory_order_relaxed);
+            snap.type0 = slots[i].type0.load(std::memory_order_relaxed);
+            snap.owner0 = slots[i].owner0.load(std::memory_order_relaxed);
+            return snap;
+        }
+    }
+    return GuestWaitSnapshot{};
 }
 
 // --- v1.2: per-thread last service call + thread-map timing ---------------
@@ -1451,6 +1609,7 @@ patch(SVC_SYNC,
                     citron_owner_program = citron_obj_owner->GetProgramId();
                     citron_owner_pid = citron_obj_owner->GetProcessId();
                 }
+                if (Citron::Diag::GuestWaitResolveLogAllowed(citron_thread, timeout_ns))
                 LOG_WARNING(Render_Vulkan,
                             "Citron diag GUEST WAIT resolve thread={} handle={:#x} type={} "
                             "obj={:#x} parent={:#x} parent_owner_program={:#x} "
@@ -1793,7 +1952,7 @@ patch(K_READABLE_EVENT,
     KScopedSchedulerLock lk{kernel};
     // Citron Reborn v0.9: log signal transitions by registered owner.
     const auto citron_owner = Citron::Diag::LookupEventOwner(this);
-    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name)) {
+    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name, this)) {
         LOG_WARNING(Render_Vulkan,
                     "Citron diag EVENT Signal ptr={:#x} owner={} program_id={:#x} "
                     "applet_id={} was_signaled={}",
@@ -1821,7 +1980,7 @@ patch(K_READABLE_EVENT,
     KScopedSchedulerLock lk{kernel};
     // Citron Reborn v0.9: log clear/reset transitions by registered owner.
     const auto citron_owner = Citron::Diag::LookupEventOwner(this);
-    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name)) {
+    if (Citron::Diag::EventTransitionLogAllowed(citron_owner.name, this)) {
         LOG_WARNING(Render_Vulkan,
                     "Citron diag EVENT Reset ptr={:#x} owner={} program_id={:#x} "
                     "applet_id={} was_signaled={}",
@@ -2132,20 +2291,33 @@ patch(VSYNC_MANAGER,
             }
             const auto citron_call =
                 Citron::Diag::LookupThreadServiceCall(citron_thread->GetThreadId());
+            const auto citron_info =
+                Citron::Diag::LookupThreadInfo(citron_thread->GetThreadId());
+            const auto citron_delta = Citron::Diag::NoteThreadMapSample(
+                citron_thread->GetThreadId(), citron_thread->GetCpuTime(),
+                citron_thread->GetYieldScheduleCount());
+            const auto citron_wait =
+                Citron::Diag::LookupGuestWait(citron_thread->GetThreadId());
             const auto* citron_owner = citron_thread->GetOwnerProcess();
             const auto& citron_ctx = citron_thread->GetContext();
             LOG_ERROR(Render_Vulkan,
-                      "Citron diag THREAD id={} type={} state={} raw_state={} wait_reason={} "
-                      "svc_id={:#x} calling_svc={} pc={:#x} lr={:#x} sp={:#x} prio={} "
+                      "Citron diag THREAD id={} name={} entry={:#x} creator={} started={} "
+                      "type={} state={} raw_state={} wait_reason={} "
+                      "svc_id={} svc_id_hex={:#x} calling_svc={} pc={:#x} lr={:#x} sp={:#x} prio={} "
                       "base_prio={} core={} current_core={} program={:#x} addr_key={:#x} "
                       "condvar_key={:#x} cpu_time={} last_sched_tick={} sched_count={} "
-                      "suspended={} last_service={} last_function={} last_cmd={} "
+                      "suspended={} cpu_delta={} sched_delta={} delta_first={} "
+                      "wait_active={} wait_age_ms={} wait_timeout_ns={} wait_num={} "
+                      "wait_handle0={:#x} wait_handle1={:#x} wait_obj0={:#x} wait_type0={} "
+                      "wait_owner0={} last_service={} last_function={} last_cmd={} "
                       "last_call_age_ms={} service_calls={}",
-                      citron_thread->GetThreadId(),
+                      citron_thread->GetThreadId(), citron_info.name, citron_info.entry,
+                      citron_info.creator_thread, citron_info.started,
                       static_cast<std::uint32_t>(citron_thread->GetThreadType()),
                       static_cast<std::uint32_t>(citron_thread->GetState()),
                       static_cast<std::uint32_t>(citron_thread->GetRawState()),
                       static_cast<std::uint32_t>(citron_thread->GetWaitReasonForDebugging()),
+                      static_cast<std::uint32_t>(citron_thread->GetSvcId()),
                       static_cast<std::uint32_t>(citron_thread->GetSvcId()),
                       citron_thread->IsCallingSvc(), citron_ctx.pc, citron_ctx.lr, citron_ctx.sp,
                       citron_thread->GetPriority(), citron_thread->GetBasePriority(),
@@ -2155,6 +2327,10 @@ patch(VSYNC_MANAGER,
                       citron_thread->GetConditionVariableKey(), citron_thread->GetCpuTime(),
                       citron_thread->GetLastScheduledTick(),
                       citron_thread->GetYieldScheduleCount(), citron_thread->IsSuspended(),
+                      citron_delta.cpu_time, citron_delta.sched_count, citron_delta.first,
+                      citron_wait.active, citron_wait.age_ms, citron_wait.timeout_ns,
+                      citron_wait.num_handles, citron_wait.handle0, citron_wait.handle1,
+                      citron_wait.obj0, citron_wait.type0, citron_wait.owner0,
                       citron_call.service, citron_call.function, citron_call.command,
                       citron_call.time_ms ? Citron::Diag::NowMs() - citron_call.time_ms : -1,
                       citron_call.count);
@@ -2166,6 +2342,187 @@ patch(VSYNC_MANAGER,
         event->Signal(kernel);
     }
 }""")
+
+
+# --- v1.3: name every wait owner + condvar + thread creation (internal) ----
+# VSPhone v1.2 log (Smash, update 13.0.5 activated): hang ~4.7s after load,
+# right after HID sixaxis init; frames=0, pipelines=3; 11 guest threads,
+# 10 in nn::os::WaitEvent at the same PC, thread 82 in
+# WaitProcessWideKeyAtomic (condvar). AM system event already consumed,
+# vi-vsync cycling. Hypothesis: job dispatch signal lost/never sent, or an
+# HLE service event that never signals. v1.2 could not name the WaitEvent
+# owners (service events were "unregistered": ServiceContext::CreateEvent
+# receives a name and discards it) nor any condvar Signal.
+# v1.3 is diagnostic only, zero behaviour change, internal VSPhone test
+# build -- delivery still requires the game opening 100% with screen shown:
+#  * ServiceContext::CreateEvent registers svc-<name> for every HLE service
+#    event (HID/vi/audren/nvdrv/fs/...), AM names overwrite as before, and
+#    GetDisplayVsyncEvent registers vi-vsync-event with the display id.
+#  * Event Signal/Reset log budget is per handle (64) under a global cap.
+#  * Guest waits: every unsatisfied WaitSynchronization registers a slot
+#    (finite timeouts too); resolve lines capped per thread for finite
+#    waits. THREAD MAP joins thread -> active wait handle/obj/type/owner,
+#    prints registered name/entry/creator, svc_id decimal+hex separate from
+#    calling_svc, and cpu_time/sched_count deltas since the previous dump.
+#  * Condvar: Wait/Signal/SignalImpl log address/cv_key/tag/count/waiters/
+#    prev_tag/owner, capped per cv_key.
+#  * CreateThread/StartThread log id/entry/arg/prio/core/creator/program.
+KERNEL_HELPERS_CPP = "src/core/hle/service/kernel_helpers.cpp"
+patch(KERNEL_HELPERS_CPP, '#include "core/core.h"\n',
+      '#include "common/citron_diag.h"\n#include "core/core.h"\n')
+patch(KERNEL_HELPERS_CPP,
+      """    // Register the event.
+    Kernel::KEvent::Register(kernel, event);
+
+    return event;
+""",
+      """    // Register the event.
+    Kernel::KEvent::Register(kernel, event);
+
+    // Citron Reborn v1.3: the name was received and discarded; register it
+    // so guest waits on HID/vi/audren/nvdrv/fs events name their owner.
+    Citron::Diag::NoteEventOwner(
+        std::addressof(event->GetReadableEvent()), "svc-" + name,
+        process != nullptr ? process->GetProgramId() : 0, 0);
+
+    return event;
+""")
+APP_DISPLAY_CPP = "src/core/hle/service/vi/application_display_service.cpp"
+patch(APP_DISPLAY_CPP, '#include "core/hle/service/cmif_serialization.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n'
+      '#include "core/hle/service/cmif_serialization.h"\n')
+patch(APP_DISPLAY_CPP,
+      """    m_container->LinkVsyncEvent(display_id, &it->second);
+    *out_vsync_event = it->second.GetHandle();
+""",
+      """    m_container->LinkVsyncEvent(display_id, &it->second);
+    *out_vsync_event = it->second.GetHandle();
+    // Citron Reborn v1.3: name the vsync event handed to the guest.
+    Citron::Diag::NoteEventOwner(*out_vsync_event, "vi-vsync-event", 0, display_id);
+""")
+SVC_CONDVAR = "src/core/hle/kernel/svc/svc_condition_variable.cpp"
+patch(SVC_CONDVAR, '#include "core/core.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "core/core.h"\n'
+      '#include "core/hle/kernel/k_thread.h"\n')
+patch(SVC_CONDVAR,
+      """    // Wait on the condition variable.
+    R_RETURN(
+        GetCurrentProcess(system.Kernel())
+            .WaitConditionVariable(address, Common::AlignDown(cv_key, sizeof(u32)), tag, timeout));
+""",
+      """    // Citron Reborn v1.3: condvar wait entry/exit (capped per cv_key).
+    const std::uint64_t citron_cv_key = Common::AlignDown(cv_key, sizeof(u32));
+    const std::uint64_t citron_thread = GetCurrentThread(system.Kernel()).GetThreadId();
+    const std::int64_t citron_start = Citron::Diag::NowMs();
+    if (Citron::Diag::CondvarLogAllowed(citron_cv_key)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag CONDVAR WAIT begin thread={} address={:#x} cv_key={:#x} "
+                    "tag={:#x} timeout_ns={} program={:#x}",
+                    citron_thread, address, citron_cv_key, tag, timeout_ns,
+                    GetCurrentProcess(system.Kernel()).GetProgramId());
+    }
+    const Result citron_result = GetCurrentProcess(system.Kernel())
+                                     .WaitConditionVariable(address, citron_cv_key, tag, timeout);
+    if (Citron::Diag::CondvarLogAllowed(citron_cv_key)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag CONDVAR WAIT end thread={} address={:#x} cv_key={:#x} "
+                    "tag={:#x} age_ms={} result={:#x}",
+                    citron_thread, address, citron_cv_key, tag,
+                    Citron::Diag::NowMs() - citron_start,
+                    static_cast<std::uint32_t>(citron_result.raw));
+    }
+    R_RETURN(citron_result);
+""")
+patch(SVC_CONDVAR,
+      """void SignalProcessWideKey(Core::System& system, u64 cv_key, s32 count) {
+    LOG_TRACE(Kernel_SVC, "called, cv_key={:#x}, count={:#08x}", cv_key, count);
+""",
+      """void SignalProcessWideKey(Core::System& system, u64 cv_key, s32 count) {
+    LOG_TRACE(Kernel_SVC, "called, cv_key={:#x}, count={:#08x}", cv_key, count);
+    // Citron Reborn v1.3: who signals which condvar, and how many.
+    if (Citron::Diag::CondvarLogAllowed(Common::AlignDown(cv_key, sizeof(u32)))) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag CONDVAR SIGNAL caller_thread={} cv_key={:#x} count={} "
+                    "program={:#x}",
+                    GetCurrentThread(system.Kernel()).GetThreadId(),
+                    Common::AlignDown(cv_key, sizeof(u32)), count,
+                    GetCurrentProcess(system.Kernel()).GetProgramId());
+    }
+""")
+K_CONDVAR = "src/core/hle/kernel/k_condition_variable.cpp"
+patch(K_CONDVAR, '#include "core/arm/exclusive_monitor.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n'
+      '#include "core/arm/exclusive_monitor.h"\n')
+patch(K_CONDVAR,
+      """    if (can_access) {
+        if (prev_tag == Svc::InvalidHandle) {
+""",
+      """    // Citron Reborn v1.3: signalled waiter reacquiring the mutex.
+    if (Citron::Diag::CondvarLogAllowed(thread->GetConditionVariableKey())) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron diag CONDVAR SIGNALIMPL thread={} address={:#x} cv_key={:#x} "
+                    "tag={:#x} prev_tag={:#x} can_access={}",
+                    thread->GetThreadId(), GetInteger(address),
+                    thread->GetConditionVariableKey(), own_tag, prev_tag, can_access);
+    }
+    if (can_access) {
+        if (prev_tag == Svc::InvalidHandle) {
+""")
+patch(K_CONDVAR,
+      """        // If we have no waiters, clear the has waiter flag.
+        if (it == m_tree.end() || it->GetConditionVariableKey() != cv_key) {
+""",
+      """        // Citron Reborn v1.3: how many waiters this signal actually woke.
+        if (Citron::Diag::CondvarLogAllowed(cv_key)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag CONDVAR SIGNAL done cv_key={:#x} count={} "
+                        "waiters_signaled={} has_more_waiters={}",
+                        cv_key, count, num_waiters,
+                        it != m_tree.end() && it->GetConditionVariableKey() == cv_key);
+        }
+        // If we have no waiters, clear the has waiter flag.
+        if (it == m_tree.end() || it->GetConditionVariableKey() != cv_key) {
+""")
+patch(K_CONDVAR,
+      """        // Begin waiting.
+        wait_queue.SetHardwareTimer(timer);
+        cur_thread->BeginWait(m_system.Kernel(), std::addressof(wait_queue));
+""",
+      """        // Citron Reborn v1.3: waiter inserted on the condvar tree.
+        if (Citron::Diag::CondvarLogAllowed(key)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag CONDVAR WAIT inserted thread={} address={:#x} "
+                        "cv_key={:#x} tag={:#x} timeout={}",
+                        cur_thread->GetThreadId(), GetInteger(addr), key, value, timeout);
+        }
+        // Begin waiting.
+        wait_queue.SetHardwareTimer(timer);
+        cur_thread->BeginWait(m_system.Kernel(), std::addressof(wait_queue));
+""")
+SVC_THREAD = "src/core/hle/kernel/svc/svc_thread.cpp"
+patch(SVC_THREAD, '#include "common/scope_exit.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/scope_exit.h"\n')
+patch(SVC_THREAD,
+      """    // Pass the thread handle to the thread local region.
+    process.GetMemory().Write32(GetInteger(thread->GetTlsAddress()) + 0x110, *out_handle);
+""",
+      """    // Pass the thread handle to the thread local region.
+    process.GetMemory().Write32(GetInteger(thread->GetTlsAddress()) + 0x110, *out_handle);
+
+    // Citron Reborn v1.3: thread creation registry for the thread map.
+    Citron::Diag::NoteThreadCreated(
+        thread->GetThreadId(), "user-thread", entry_point, arg, priority, core_id,
+        GetCurrentThread(kernel).GetThreadId(), process.GetProgramId());
+""")
+patch(SVC_THREAD,
+      """    // Try to start the thread.
+    R_TRY(thread->Run(system.Kernel()));
+""",
+      """    // Citron Reborn v1.3: thread start registry for the thread map.
+    Citron::Diag::NoteThreadStarted(thread->GetThreadId());
+    // Try to start the thread.
+    R_TRY(thread->Run(system.Kernel()));
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
