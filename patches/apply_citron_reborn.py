@@ -131,7 +131,7 @@ patch(SETTINGS,
 
 # --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.6-mali"')
+      'versionName = "1.7-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -298,6 +298,22 @@ inline std::atomic<std::int64_t>& StageStartMsRef() {
     return start;
 }
 inline std::atomic<std::uint64_t>& PipelinesCreatedRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& DrawsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& ClearsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& BlitsRef() {
+    static std::atomic<std::uint64_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint64_t>& ShaderErrorsRef() {
     static std::atomic<std::uint64_t> value{0};
     return value;
 }
@@ -2814,7 +2830,7 @@ patch(PRESENT_LAYER_CPP,
                         "Citron diag PRESENT call={} accelerated={} addr={:#x} offset={} "
                         "width={} height={} stride={} format={} blending={} mask={:#x} "
                         "crop=({},{},{},{}) tex={}x{} scaled={}x{} ptr={} samples={} "
-                        "nonzero={} checksum={:#x} centre={:#010x}",
+                        "guest_cpu_nonzero={} guest_cpu_checksum={:#x} guest_cpu_centre={:#010x}",
                         citron_call, use_accelerated, framebuffer.address, framebuffer.offset,
                         framebuffer.width, framebuffer.height, framebuffer.stride,
                         static_cast<u32>(framebuffer.pixel_format),
@@ -2835,6 +2851,173 @@ patch(HARDWARE_COMPOSER_CPP,
       "                        m_frame_number, consumer_id, layer->z_index,",
       "                        m_frame_number, display.stack.layers.size(), consumer_id,\n"
       "                        layer->z_index,")
+
+# --- v1.7: GPU readback + draw counters (internal, zero behaviour) -------
+# v1.6 guest-CPU sample was zero, but accelerated image lives in Vulkan
+# texture and need not be in guest memory. v1.7 copies presented image to
+# staging (capped, Finish stall only on sampled calls), samples GPU pixels,
+# logs guest format/swizzle/layout, driver, BCn setting, draws/clears/
+# blits/shader-errors counters. GPU nonzero + black = present/driver;
+# GPU zero + draws = render black; GPU zero + no draws = no content yet.
+VK_RASTERIZER_CPP = "src/video_core/renderer_vulkan/vk_rasterizer.cpp"
+patch(VK_RASTERIZER_CPP, '#include "common/assert.h"\n',
+      '#include "common/assert.h"\n#include "common/citron_diag.h"\n')
+patch(VK_RASTERIZER_CPP,
+      "void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {\n",
+      "void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {\n"
+      "    Citron::Diag::DrawsRef().fetch_add(1, std::memory_order_relaxed);\n")
+patch(VK_RASTERIZER_CPP,
+      "void RasterizerVulkan::DrawTexture() {\n",
+      "void RasterizerVulkan::DrawTexture() {\n"
+      "    Citron::Diag::DrawsRef().fetch_add(1, std::memory_order_relaxed);\n")
+patch(VK_RASTERIZER_CPP,
+      "            blit_image.ClearColor(framebuffer, color_mask, regs.clear_color, dst_region);\n",
+      "            Citron::Diag::ClearsRef().fetch_add(1, std::memory_order_relaxed);\n"
+      "            blit_image.ClearColor(framebuffer, color_mask, regs.clear_color, dst_region);\n")
+patch(VK_RASTERIZER_CPP,
+      "    return texture_cache.BlitImage(dst, src, copy_config);\n",
+      "    Citron::Diag::BlitsRef().fetch_add(1, std::memory_order_relaxed);\n"
+      "    return texture_cache.BlitImage(dst, src, copy_config);\n")
+patch(VK_RASTERIZER_CPP,
+      """    info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
+    info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
+    return info;""",
+      """    info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
+    info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
+    info.guest_format = static_cast<u32>(image_view->format);
+    info.swizzle_r = static_cast<u32>(image_view->Swizzle().r);
+    info.swizzle_g = static_cast<u32>(image_view->Swizzle().g);
+    info.swizzle_b = static_cast<u32>(image_view->Swizzle().b);
+    info.swizzle_a = static_cast<u32>(image_view->Swizzle().a);
+    return info;""")
+VK_BLIT_SCREEN_H = "src/video_core/renderer_vulkan/vk_blit_screen.h"
+patch(VK_BLIT_SCREEN_H,
+      """    u32 scaled_width{};
+    u32 scaled_height{};
+};""",
+      """    u32 scaled_width{};
+    u32 scaled_height{};
+    u32 guest_format{};
+    u32 swizzle_r{};
+    u32 swizzle_g{};
+    u32 swizzle_b{};
+    u32 swizzle_a{};
+};""")
+VK_PIPELINE_CACHE_CPP = "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
+patch(VK_PIPELINE_CACHE_CPP, '#include "common/alignment.h"\n#include "common/citron_diag.h"\n',
+      '#include "common/alignment.h"\n#include "common/citron_diag.h"\n')
+patch(VK_PIPELINE_CACHE_CPP,
+      '    LOG_ERROR(Render_Vulkan, "{}", exception.what());\n    return nullptr;\n}\n\nstd::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline() {',
+      '    Citron::Diag::ShaderErrorsRef().fetch_add(1, std::memory_order_relaxed);\n'
+      '    LOG_ERROR(Render_Vulkan, "Citron diag SHADER_ERROR {}", exception.what());\n'
+      '    return nullptr;\n}\n\nstd::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline() {')
+patch(PRESENT_LAYER_CPP, '#include "common/logging.h"\n#include "common/settings.h"\n',
+      '#include "common/citron_diag.h"\n#include "common/logging.h"\n#include "common/settings.h"\n'
+      '#include "video_core/vulkan_common/vulkan_device.h"\n')
+patch(PRESENT_LAYER_CPP,
+      """    UpdateDescriptorSet(device, source_image_view, sampler, image_index);
+    *out_descriptor_set = descriptor_sets[image_index];
+}""",
+      """    UpdateDescriptorSet(device, source_image_view, sampler, image_index);
+    *out_descriptor_set = descriptor_sets[image_index];
+
+    // Citron Reborn v1.7: capped GPU readback of presented image.
+    {
+        static u64 citron_readback_calls = 0;
+        const u64 citron_rb = citron_readback_calls++;
+        if ((citron_rb < 10 || citron_rb % 600 == 0) && buffer && scaled_width > 0 &&
+            scaled_height > 0) {
+            const VkBufferImageCopy citron_copy{
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                     .mipLevel = 0,
+                                     .baseArrayLayer = 0,
+                                     .layerCount = 1},
+                .imageOffset = {.x = 0, .y = 0, .z = 0},
+                .imageExtent = {.width = scaled_width, .height = scaled_height, .depth = 1},
+            };
+            const VkImage citron_image = source_image;
+            const VkBuffer citron_buffer = *buffer;
+            scheduler.Record([citron_image, citron_buffer, citron_copy](vk::CommandBuffer cmdbuf) {
+                const VkImageMemoryBarrier citron_base{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = citron_image,
+                    .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                         .baseMipLevel = 0,
+                                         .levelCount = 1,
+                                         .baseArrayLayer = 0,
+                                         .layerCount = 1},
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, citron_base);
+                cmdbuf.CopyImageToBuffer(citron_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         citron_buffer, citron_copy);
+                VkImageMemoryBarrier citron_back = citron_base;
+                citron_back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                citron_back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                citron_back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                citron_back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       0, citron_back);
+            });
+            scheduler.Finish();
+            buffer.Invalidate();
+            const std::span<const u8> citron_mapped = buffer.Mapped();
+            const u64 citron_words_total =
+                std::min<u64>(citron_mapped.size() / 4,
+                              static_cast<u64>(scaled_width) * scaled_height);
+            u32 citron_gpu_nonzero = 0;
+            u32 citron_gpu_samples = 0;
+            u64 citron_gpu_checksum = 0;
+            u32 citron_gpu_centre = 0;
+            if (citron_words_total > 0) {
+                const u32* citron_wp = reinterpret_cast<const u32*>(citron_mapped.data());
+                const u64 citron_step = citron_words_total > 4096 ? citron_words_total / 4096 : 1;
+                for (u64 i = 0; i < citron_words_total; i += citron_step) {
+                    const u32 citron_word = citron_wp[i];
+                    citron_gpu_samples++;
+                    citron_gpu_checksum += citron_word;
+                    if (citron_word != 0 && citron_word != 0xFF000000) {
+                        citron_gpu_nonzero++;
+                    }
+                }
+                citron_gpu_centre = citron_wp[citron_words_total / 2];
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "Citron diag READBACK call={} accelerated={} extent={}x{} "
+                        "guest_format={} swizzle=({},{},{},{}) layout=GENERAL "
+                        "gpu_nonzero={} gpu_samples={} gpu_checksum={:#x} "
+                        "gpu_centre={:#010x} draws={} clears={} blits={} "
+                        "shader_errors={} pipelines={} bcn_astc_setting={} driver={}",
+                        citron_rb, use_accelerated, scaled_width, scaled_height,
+                        texture_info ? texture_info->guest_format : 0,
+                        texture_info ? texture_info->swizzle_r : 0,
+                        texture_info ? texture_info->swizzle_g : 0,
+                        texture_info ? texture_info->swizzle_b : 0,
+                        texture_info ? texture_info->swizzle_a : 0, citron_gpu_nonzero,
+                        citron_gpu_samples, citron_gpu_checksum, citron_gpu_centre,
+                        Citron::Diag::DrawsRef().load(std::memory_order_relaxed),
+                        Citron::Diag::ClearsRef().load(std::memory_order_relaxed),
+                        Citron::Diag::BlitsRef().load(std::memory_order_relaxed),
+                        Citron::Diag::ShaderErrorsRef().load(std::memory_order_relaxed),
+                        Citron::Diag::PipelinesCreatedRef().load(std::memory_order_relaxed),
+                        Settings::values.bcn_astc_recompression.GetValue(),
+                        device.GetDriverName());
+        }
+    }
+}""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
