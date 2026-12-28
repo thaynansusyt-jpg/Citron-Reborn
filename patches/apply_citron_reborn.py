@@ -120,19 +120,21 @@ patch(SETTINGS, "ScalingFilter::NearestNeighbor", "ScalingFilter::Bilinear")
 # Low GPU accuracy: what Speed mode uses; High is tuned for strong Adreno.
 patch(SETTINGS, "GpuAccuracy::High,\n                                                      \"gpu_accuracy\"",
       "GpuAccuracy::Low,\n                                                      \"gpu_accuracy\"")
-# Async shader building stays OFF (v0.4, Emboar plan): it is a suspect in
-# the Smash hang on v0.3, and the point-of-use force below applies even
-# with a saved config. Default kept false to match.
+# Async shader building: OFF from v0.4 to v2.0 (suspect in the Smash hang
+# on v0.3). v2.1 turns it ON (default and point-of-use force below): the
+# v2.0 device test showed the boot waiting for every disk pipeline with
+# FPS 0, so draws whose pipeline is still compiling must be skipped for a
+# frame instead of blocking the first frame.
 patch(SETTINGS, 'use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders"',
-      'use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders"')
+      'use_asynchronous_shaders{linkage, true, "use_asynchronous_shaders"')
 # Frame pacing targeted at 30 fps games (Pokemon Sword) instead of Auto/120.
 patch(SETTINGS,
       "FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_Auto,\n                                                               FramePacingMode::Target_120,",
       "FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_30,\n                                                               FramePacingMode::Target_120,")
 
-# --- Version: v1.5-mali internal test (not a delivery) ----------------------
+# --- Version ---------------------------------------------------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "2.0-mali"')
+      'versionName = "2.1-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -220,8 +222,8 @@ patch(VK_TEXTURE_CACHE,
 # pipeline_worker_count can otherwise reach 8).
 patch(VK_PIPELINE_CACHE,
       "      use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},",
-      """      // Citron Reborn v0.4: async shaders forced off (see patch notes).
-      use_asynchronous_shaders{false},""")
+      """      // Citron Reborn v2.1: async shaders forced on (see patch notes).
+      use_asynchronous_shaders{true},""")
 patch(VK_PIPELINE_CACHE,
       """    bool build_in_parallel) try {
     auto hash = key.Hash();
@@ -1029,7 +1031,7 @@ patch(VULKAN_DEVICE,
     LOG_WARNING(Render_Vulkan,
                 "Citron diag GPU: name={} vendor={:#x} device={:#x} driver_id={} "
                 "driver_version={:#x} api={}.{}.{} async_gpu_setting={} "
-                "async_shaders_setting={} async_shaders_effective=false "
+                "async_shaders_setting={} async_shaders_effective=true "
                 "async_presentation_setting={} workers_mali=2",
                 properties.properties.deviceName, properties.properties.vendorID,
                 properties.properties.deviceID, static_cast<int>(driver_id),
@@ -1301,9 +1303,9 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v2.0 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v2.1 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
-                        " | workers=2 BCn=Smash-on async=off"
+                        " | workers=2 BCn=Smash-on async=on"
                 }
                 handler.postDelayed(this, 1000)
             }
@@ -3101,7 +3103,7 @@ patch(PRESENT_LAYER_CPP,
             static std::atomic<bool> citron_bc_logged{false};
             if (!citron_bc_logged.exchange(true)) {
                 LOG_WARNING(Render_Vulkan,
-                            "Citron v2.0 present copy path={} src={}x{} dst={}x{}",
+                            "Citron v2.1 present copy path={} src={}x{} dst={}x{}",
                             citron_can_blit ? "B-blit" : "C-staging", scaled_width,
                             scaled_height, framebuffer.width, framebuffer.height);
             }
@@ -3214,6 +3216,383 @@ patch(PRESENT_LAYER_CPP,
                                         : *raw_image_views[image_index];
 """)
 patch(PRESENT_LAYER_CPP, '#include <variant>\n', '#include <array>\n#include <atomic>\n#include <variant>\n')
+
+# --- v2.1: boot nao espera todos os shaders do disco ----------------------
+# v2.0 device test (VSPhone, Smash): FPS 0, "criando shaders" 63s+,
+# pipelines=305, frames=0. LoadDiskResources enfileira todos os pipelines
+# salvos em 2 workers Background/Low e WaitForRequests bloqueia o boot
+# ate o ultimo; async estava forcado off, entao nem o primeiro frame sai.
+# O present B+C da v2.0 nem foi exercitado. v2.1:
+#  - espera no maximo 8s pelos pipelines do disco; o resto continua nos
+#    workers em segundo plano (estado em shared_ptr, callback copiado e
+#    desligado apos o retorno para nao chamar UI morta);
+#  - async shaders forcado ON (acima): draw sem pipeline pronto pula um
+#    frame em vez de travar;
+#  - workers em prioridade normal (Default), teto de 2 no Mali mantido;
+#  - cache de pipelines do driver Vulkan forcado ON no ponto de uso;
+#  - cache_mutex protege graphics/compute_cache: workers do disco inserem
+#    enquanto o runtime consulta/cria (iterador nunca atravessa unlock);
+#  - flush do cache do driver nao serializa com load do disco em voo;
+#    destrutor e um novo LoadDiskResources esperam os workers antes.
+VK_PIPELINE_CACHE_H = "src/video_core/renderer_vulkan/vk_pipeline_cache.h"
+patch(VK_PIPELINE_CACHE_H, "#include <memory>\n",
+      "#include <memory>\n#include <mutex>\n")
+patch(VK_PIPELINE_CACHE_H,
+      """    ::Common::unordered_map<ComputePipelineCacheKey, std::unique_ptr<ComputePipeline>> compute_cache;
+    ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
+""",
+      """    // Citron Reborn v2.1: disk-load workers insert into these caches
+    // while the runtime thread looks up/creates pipelines (boot no
+    // longer waits for every disk pipeline). Declared before the caches
+    // so it outlives them; workers are destroyed before both.
+    std::mutex cache_mutex;
+    std::atomic_bool disk_load_in_flight{};
+    ::Common::unordered_map<ComputePipelineCacheKey, std::unique_ptr<ComputePipeline>> compute_cache;
+    ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
+""")
+patch(VK_PIPELINE_CACHE, "#include <chrono>\n",
+      "#include <chrono>\n#include <condition_variable>\n")
+patch(VK_PIPELINE_CACHE,
+      "      use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue()},\n",
+      "      // Citron Reborn v2.1: driver pipeline cache forced on.\n"
+      "      use_vulkan_pipeline_cache{true},\n")
+patch(VK_PIPELINE_CACHE,
+      """      workers(device.HasBrokenParallelShaderCompiling() ? 2ULL : GetTotalPipelineWorkers(),
+              "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
+""",
+      """      workers(device.HasBrokenParallelShaderCompiling() ? 2ULL : GetTotalPipelineWorkers(),
+              "VkPipelineBuilder", {}, Common::ThreadPlacement::Default),
+""")
+patch(VK_PIPELINE_CACHE,
+      """PipelineCache::~PipelineCache() {
+    if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
+""",
+      """PipelineCache::~PipelineCache() {
+    // Citron Reborn v2.1: background disk pipelines capture `this`; wait
+    // for them (and queued serialization) before serializing/destroying.
+    workers.WaitForRequests();
+    serialization_thread.WaitForRequests();
+    if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
+""")
+patch(VK_PIPELINE_CACHE,
+      """    const auto [pair, is_new]{compute_cache.try_emplace(key)};
+    auto& pipeline{pair->second};
+    if (is_new) {
+        pipeline = CreateComputePipeline(key, shader);
+    }
+    // Deliberately never skipped while still compiling, unlike graphics (BuiltPipeline()): a
+    // skipped draw only drops an object for a frame, but a skipped dispatch leaves its output
+    // buffer stale or uninitialized for every later draw/dispatch that reads it (culling, indirect
+    // args, particles, lighting) - and a one-shot dispatch would never run at all.
+    return pipeline.get();
+""",
+      """    // Citron Reborn v2.1: cache_mutex vs background disk-load inserts.
+    // The iterator never crosses the unlock (rehash would invalidate it);
+    // creation itself runs unlocked so disk inserts are not stalled.
+    bool is_new = false;
+    ComputePipeline* existing = nullptr;
+    {
+        std::scoped_lock lock{cache_mutex};
+        const auto [pair, inserted]{compute_cache.try_emplace(key)};
+        is_new = inserted;
+        existing = pair->second.get();
+    }
+    if (!is_new) {
+        return existing;
+    }
+    auto created = CreateComputePipeline(key, shader);
+    std::scoped_lock lock{cache_mutex};
+    const auto it = compute_cache.find(key);
+    if (it == compute_cache.end()) {
+        return nullptr;
+    }
+    if (!it->second) {
+        it->second = std::move(created);
+    }
+    // Deliberately never skipped while still compiling, unlike graphics:
+    // a skipped dispatch leaves its output buffer stale for later draws.
+    return it->second.get();
+""")
+patch(VK_PIPELINE_CACHE,
+      """GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+    const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
+    auto& pipeline{pair->second};
+    if (is_new) {
+        pipeline = CreateGraphicsPipeline();
+    }
+    if (!pipeline) {
+        return nullptr;
+    }
+""",
+      """GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+    // Citron Reborn v2.1: same cache_mutex discipline as compute above.
+    bool is_new = false;
+    GraphicsPipeline* pipeline = nullptr;
+    {
+        std::scoped_lock lock{cache_mutex};
+        const auto [pair, inserted]{graphics_cache.try_emplace(graphics_key)};
+        is_new = inserted;
+        pipeline = pair->second.get();
+    }
+    if (is_new) {
+        auto created = CreateGraphicsPipeline();
+        std::scoped_lock lock{cache_mutex};
+        const auto it = graphics_cache.find(graphics_key);
+        if (it == graphics_cache.end()) {
+            return nullptr;
+        }
+        if (!it->second) {
+            it->second = std::move(created);
+        }
+        pipeline = it->second.get();
+    }
+    if (!pipeline) {
+        return nullptr;
+    }
+""")
+patch(VK_PIPELINE_CACHE,
+      """    if (current_pipeline) {
+        current_pipeline->AddTransition(pipeline.get());
+    }
+    current_pipeline = pipeline.get();
+""",
+      """    if (current_pipeline) {
+        current_pipeline->AddTransition(pipeline);
+    }
+    current_pipeline = pipeline;
+""")
+# LoadDiskResources: shared state + copied callback + bounded wait.
+patch(VK_PIPELINE_CACHE,
+      """    // Citron Reborn v0.6: name this stage for the watchdog.
+    Citron::Diag::Begin("pipeline-cache-load-disk");
+""",
+      """    // Citron Reborn v0.6: name this stage for the watchdog.
+    Citron::Diag::Begin("pipeline-cache-load-disk");
+    // Citron Reborn v2.1: a previous title may still be compiling disk
+    // pipelines in the background; finish it before reusing the caches
+    // and the driver pipeline cache for a new title.
+    if (disk_load_in_flight.load(std::memory_order_acquire)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Citron v2.1 waiting previous disk pipelines before new load");
+        workers.WaitForRequests();
+        disk_load_in_flight.store(false, std::memory_order_release);
+    }
+""")
+patch(VK_PIPELINE_CACHE,
+      """    struct {
+        std::mutex mutex;
+        size_t total{};
+        size_t built{};
+        bool has_loaded{};
+        std::unique_ptr<PipelineStatistics> statistics;
+    } state;
+""",
+      """    // Citron Reborn v2.1: shared so background workers outlive the
+    // bounded boot wait below; callback copied for the same reason.
+    struct CitronDiskLoadState {
+        std::mutex mutex;
+        std::condition_variable done_cv;
+        size_t total{};
+        size_t built{};
+        bool has_loaded{};
+        bool report_progress{true};
+        bool timed_out{};
+        std::unique_ptr<PipelineStatistics> statistics;
+    };
+    auto state = std::make_shared<CitronDiskLoadState>();
+    const auto callback_copy = callback;
+""")
+patch(VK_PIPELINE_CACHE,
+      "        state.statistics = std::make_unique<PipelineStatistics>(device);\n",
+      "        state->statistics = std::make_unique<PipelineStatistics>(device);\n")
+patch(VK_PIPELINE_CACHE,
+      """        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback]() mutable {
+            ShaderPools pools;
+            auto pipeline{CreateComputePipeline(pools, key, env_, state.statistics.get(), false)};
+            std::scoped_lock lock{state.mutex};
+            if (pipeline) {
+                compute_cache.emplace(key, std::move(pipeline));
+            }
+            ++state.built;
+            if (state.has_loaded) {
+                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
+            }
+        });
+        ++state.total;
+""",
+      """        workers.QueueWork([this, key, env_ = std::move(env), state, callback_copy]() mutable {
+            ShaderPools pools;
+            auto pipeline{CreateComputePipeline(pools, key, env_, state->statistics.get(), false)};
+            if (pipeline) {
+                std::scoped_lock cache_lock{cache_mutex};
+                compute_cache.emplace(key, std::move(pipeline));
+            }
+            bool citron_last = false;
+            bool citron_report_stats = false;
+            size_t citron_built = 0;
+            size_t citron_total = 0;
+            {
+                std::scoped_lock lock{state->mutex};
+                ++state->built;
+                citron_built = state->built;
+                citron_total = state->total;
+                citron_last = state->has_loaded && state->built >= state->total;
+                citron_report_stats = citron_last && state->timed_out;
+                if (state->has_loaded && state->report_progress) {
+                    callback_copy(VideoCore::LoadCallbackStage::Build, state->built,
+                                  state->total);
+                }
+            }
+            state->done_cv.notify_all();
+            if (citron_last) {
+                disk_load_in_flight.store(false, std::memory_order_release);
+                LOG_WARNING(Render_Vulkan, "Citron v2.1 disk pipelines done built={} total={}",
+                            citron_built, citron_total);
+            }
+            if (citron_report_stats && state->statistics) {
+                state->statistics->Report();
+            }
+        });
+        ++state->total;
+""")
+patch(VK_PIPELINE_CACHE,
+      """        workers.QueueWork([this, key, envs_ = std::move(envs), &state, &callback]() mutable {
+            ShaderPools pools;
+            boost::container::static_vector<Shader::Environment*, 5> env_ptrs;
+            for (auto& env : envs_) {
+                env_ptrs.push_back(&env);
+            }
+            auto pipeline{CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
+                                                 state.statistics.get(), false)};
+
+            std::scoped_lock lock{state.mutex};
+            if (pipeline) {
+                graphics_cache.emplace(key, std::move(pipeline));
+            }
+            ++state.built;
+            if (state.has_loaded) {
+                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
+            }
+        });
+        ++state.total;
+""",
+      """        workers.QueueWork([this, key, envs_ = std::move(envs), state, callback_copy]() mutable {
+            ShaderPools pools;
+            boost::container::static_vector<Shader::Environment*, 5> env_ptrs;
+            for (auto& env : envs_) {
+                env_ptrs.push_back(&env);
+            }
+            auto pipeline{CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
+                                                 state->statistics.get(), false)};
+            if (pipeline) {
+                std::scoped_lock cache_lock{cache_mutex};
+                graphics_cache.emplace(key, std::move(pipeline));
+            }
+            bool citron_last = false;
+            bool citron_report_stats = false;
+            size_t citron_built = 0;
+            size_t citron_total = 0;
+            {
+                std::scoped_lock lock{state->mutex};
+                ++state->built;
+                citron_built = state->built;
+                citron_total = state->total;
+                citron_last = state->has_loaded && state->built >= state->total;
+                citron_report_stats = citron_last && state->timed_out;
+                if (state->has_loaded && state->report_progress) {
+                    callback_copy(VideoCore::LoadCallbackStage::Build, state->built,
+                                  state->total);
+                }
+            }
+            state->done_cv.notify_all();
+            if (citron_last) {
+                disk_load_in_flight.store(false, std::memory_order_release);
+                LOG_WARNING(Render_Vulkan, "Citron v2.1 disk pipelines done built={} total={}",
+                            citron_built, citron_total);
+            }
+            if (citron_report_stats && state->statistics) {
+                state->statistics->Report();
+            }
+        });
+        ++state->total;
+""")
+patch(VK_PIPELINE_CACHE,
+      """    VideoCommon::LoadPipelines(stop_loading, pipeline_cache_filename, CACHE_VERSION, load_compute,
+                               load_graphics);
+""",
+      """    disk_load_in_flight.store(true, std::memory_order_release);
+    VideoCommon::LoadPipelines(stop_loading, pipeline_cache_filename, CACHE_VERSION, load_compute,
+                               load_graphics);
+""")
+patch(VK_PIPELINE_CACHE,
+      """    LOG_INFO(Render_Vulkan, "Total Pipeline Count: {}", state.total);
+
+    std::unique_lock lock{state.mutex};
+    callback(VideoCore::LoadCallbackStage::Build, 0, state.total);
+    state.has_loaded = true;
+    lock.unlock();
+
+    workers.WaitForRequests(stop_loading);
+""",
+      """    LOG_INFO(Render_Vulkan, "Total Pipeline Count: {}", state->total);
+
+    {
+        std::scoped_lock lock{state->mutex};
+        callback(VideoCore::LoadCallbackStage::Build, 0, state->total);
+        state->has_loaded = true;
+    }
+
+    // Citron Reborn v2.1: bounded boot wait. After 8s the game starts
+    // (async shaders skip unbuilt draws) and the remaining disk
+    // pipelines keep compiling on the workers. report_progress is
+    // cleared under the same mutex workers hold while calling the
+    // callback, so no callback fires after this function returns.
+    bool citron_completed = false;
+    size_t citron_built = 0;
+    {
+        std::unique_lock lock{state->mutex};
+        citron_completed = state->done_cv.wait_for(lock, std::chrono::seconds{8}, [&] {
+            return state->built >= state->total || stop_loading.stop_requested();
+        });
+        citron_built = state->built;
+        if (!citron_completed) {
+            state->report_progress = false;
+            state->timed_out = true;
+        }
+    }
+    if (!citron_completed) {
+        disk_load_in_flight.store(true, std::memory_order_release);
+        LOG_WARNING(Render_Vulkan,
+                    "Citron v2.1 disk pipelines continue in background built={} total={} "
+                    "async=on workers=2",
+                    citron_built, state->total);
+        Citron::Diag::End("pipeline-cache-load-disk");
+        return;
+    }
+    disk_load_in_flight.store(false, std::memory_order_release);
+    workers.WaitForRequests(stop_loading);
+""")
+patch(VK_PIPELINE_CACHE,
+      """    if (state.statistics) {
+        state.statistics->Report();
+    }
+""",
+      """    if (state->statistics) {
+        state->statistics->Report();
+    }
+""")
+patch(VK_PIPELINE_CACHE,
+      """void PipelineCache::QueueVulkanPipelineCacheFlush() {
+    if (!use_vulkan_pipeline_cache || vulkan_pipeline_cache_filename.empty()) {
+""",
+      """void PipelineCache::QueueVulkanPipelineCacheFlush() {
+    // Citron Reborn v2.1: never serialize the driver cache while
+    // background disk pipelines are still being created with it.
+    if (disk_load_in_flight.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!use_vulkan_pipeline_cache || vulkan_pipeline_cache_filename.empty()) {
+""")
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
