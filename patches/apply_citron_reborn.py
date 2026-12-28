@@ -132,7 +132,7 @@ patch(SETTINGS,
 
 # --- Version: v1.5-mali internal test (not a delivery) ----------------------
 patch(GRADLE, "versionName = getGitVersion()",
-      'versionName = "1.9-mali"')
+      'versionName = "2.0-mali"')
 
 # --- v0.2 fix: serialize pipeline compilation on ARM Mali -------------------
 # Real-device test (Mali-G610, driver 25.0.0): Pokemon Sword lost the Vulkan
@@ -1301,7 +1301,7 @@ patch(EMULATION_FRAGMENT,
                 val total = emulationViewModel.totalShaders.value
                 val stage = emulationViewModel.shaderMessage.value
                 b.loadingText.text =
-                    "Citron diag v1.9 | tempo ${elapsedSec}s | shaders $progress/$total" +
+                    "Citron diag v2.0 | tempo ${elapsedSec}s | shaders $progress/$total" +
                         " | fila $building | etapa: $stage" +
                         " | workers=2 BCn=Smash-on async=off"
                 }
@@ -3068,6 +3068,152 @@ patch(TEXTURE_CACHE_H, "#include <limits>\n",
 patch(TEXTURE_CACHE_H,
       '    // TODO: Properly implement this\n    const auto it = page_table.find(cpu_addr >> YUZU_PAGEBITS);\n    if (it == page_table.end()) {\n        return {};\n    }\n    const auto& image_map_ids = it->second;\n    boost::container::small_vector<ImageId, 4> valid_image_ids;\n    for (const ImageMapId map_id : image_map_ids) {\n        const ImageMapView& map = slot_map_views[map_id];\n        const ImageBase& image = slot_images[map.image_id];\n        if (image.cpu_addr != cpu_addr) {\n            continue;\n        }\n        if (image.image_view_ids.empty()) {\n            continue;\n        }\n        valid_image_ids.push_back(map.image_id);\n    }\n\n',
       "    // TODO: Properly implement this\n    const auto it = page_table.find(cpu_addr >> YUZU_PAGEBITS);\n    boost::container::small_vector<ImageId, 4> valid_image_ids;\n    if (it != page_table.end()) {\n        const auto& image_map_ids = it->second;\n        for (const ImageMapId map_id : image_map_ids) {\n            const ImageMapView& map = slot_map_views[map_id];\n            const ImageBase& image = slot_images[map.image_id];\n            if (image.cpu_addr != cpu_addr) {\n                continue;\n            }\n            if (image.image_view_ids.empty()) {\n                continue;\n            }\n            valid_image_ids.push_back(map.image_id);\n        }\n    }\n\n    // Citron Reborn v1.9 variante A (Smash only, guards in patch notes):\n    // present the rendered texture directly when the exact lookup misses.\n    if (valid_image_ids.empty() &&\n        Settings::GetCurrentProgramID() == 0x01006A800016E000ULL) {\n        bool have_best = false;\n        bool best_exact_start = false;\n        u64 best_range = 0;\n        u64 best_tick = 0;\n        u64 best_delta = 0;\n        ImageId best_id{};\n        for (auto [image_id, image] : slot_images) {\n            if (image->image_view_ids.empty()) {\n                continue;\n            }\n            if (image->info.size.width != config.width ||\n                image->info.size.height != config.height) {\n                continue;\n            }\n            if (cpu_addr < image->cpu_addr || cpu_addr >= image->cpu_addr_end) {\n                continue;\n            }\n            const u64 delta = static_cast<u64>(cpu_addr - image->cpu_addr);\n            if (delta != 0 && delta != config.offset) {\n                continue;\n            }\n            const bool exact_start = delta == 0;\n            const u64 range =\n                static_cast<u64>(image->cpu_addr_end - image->cpu_addr);\n            const u64 tick = image->modification_tick;\n            const bool better =\n                !have_best || (exact_start != best_exact_start ? exact_start\n                              : range != best_range        ? range < best_range\n                              : tick != best_tick          ? tick > best_tick\n                                                           : image_id.index < best_id.index);\n            if (better) {\n                have_best = true;\n                best_exact_start = exact_start;\n                best_range = range;\n                best_tick = tick;\n                best_delta = delta;\n                best_id = image_id;\n            }\n        }\n        if (have_best) {\n            static std::atomic<bool> citron_fallback_logged{false};\n            if (!citron_fallback_logged.exchange(true)) {\n                LOG_WARNING(HW_GPU,\n                            \"Citron variante A fallback: cpu_addr={:#x} offset={} \"\n                            \"delta={} exact_start={} range={} tick={} size={}x{}\",\n                            cpu_addr, config.offset, best_delta, best_exact_start,\n                            best_range, best_tick, config.width, config.height);\n            }\n            valid_image_ids.push_back(best_id);\n        }\n    }\n    if (valid_image_ids.empty()) {\n        return {};\n    }\n\n")
+
+
+# --- v2.0 B+C: Smash present por copia (blit/staging -> raw) -------------
+# v1.9 (variante A) sem imagem: lookup acha textura, amostrar direto no
+# Mali-G610 sai preto/cinza, readback GPU nonzero. v2.0 nao amostra a
+# textura renderizada: copia para raw_images[index] (caminho dos outros
+# jogos) e amostra a copia. B: vkCmdBlitImage textura->raw. C: se formato
+# raw sem blit dst, CopyImageToBuffer staging -> CopyBufferToImage raw.
+# So Smash + accelerated; outros jogos inalterados. Log uma vez B ou C.
+patch(PRESENT_LAYER_CPP,
+      """    if (!use_accelerated) {
+        UpdateRawImage(framebuffer, image_index);
+    }
+
+    VkImage source_image = texture_info ? texture_info->image : *raw_images[image_index];
+    VkImageView source_image_view =
+        texture_info ? texture_info->image_view : *raw_image_views[image_index];
+""",
+      """    const bool citron_smash_copy =
+        use_accelerated && Settings::GetCurrentProgramID() == 0x01006A800016E000ULL;
+    if (!use_accelerated) {
+        UpdateRawImage(framebuffer, image_index);
+    } else if (citron_smash_copy) {
+        const VkFormat citron_raw_format = GetFormat(framebuffer);
+        const VkFormatProperties citron_props =
+            device.GetPhysical().GetFormatProperties(citron_raw_format);
+        const bool citron_can_blit =
+            (citron_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0 &&
+            (citron_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
+        {
+            static std::atomic<bool> citron_bc_logged{false};
+            if (!citron_bc_logged.exchange(true)) {
+                LOG_WARNING(Render_Vulkan,
+                            "Citron v2.0 present copy path={} src={}x{} dst={}x{}",
+                            citron_can_blit ? "B-blit" : "C-staging", scaled_width,
+                            scaled_height, framebuffer.width, framebuffer.height);
+            }
+        }
+        const VkImage citron_src = texture_info->image;
+        const VkImage citron_dst = *raw_images[image_index];
+        const VkBuffer citron_staging = *buffer;
+        const u32 citron_sw = scaled_width;
+        const u32 citron_sh = scaled_height;
+        const u32 citron_dw = framebuffer.width;
+        const u32 citron_dh = framebuffer.height;
+        scheduler.Record([citron_src, citron_dst, citron_staging, citron_sw, citron_sh,
+                          citron_dw, citron_dh, citron_can_blit](vk::CommandBuffer cmdbuf) {
+            const VkImageSubresourceRange citron_range{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            };
+            const VkImageMemoryBarrier citron_src_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = citron_src,
+                .subresourceRange = citron_range,
+            };
+            VkImageMemoryBarrier citron_dst_barrier = citron_src_barrier;
+            citron_dst_barrier.srcAccessMask = 0;
+            citron_dst_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            citron_dst_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            citron_dst_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            citron_dst_barrier.image = citron_dst;
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, citron_src_barrier);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, citron_dst_barrier);
+            if (citron_can_blit) {
+                const VkImageBlit citron_blit{
+                    .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                       .mipLevel = 0,
+                                       .baseArrayLayer = 0,
+                                       .layerCount = 1},
+                    .srcOffsets = {{0, 0, 0},
+                                   {static_cast<s32>(citron_sw), static_cast<s32>(citron_sh), 1}},
+                    .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                       .mipLevel = 0,
+                                       .baseArrayLayer = 0,
+                                       .layerCount = 1},
+                    .dstOffsets = {{0, 0, 0},
+                                   {static_cast<s32>(citron_dw), static_cast<s32>(citron_dh), 1}},
+                };
+                cmdbuf.BlitImage(citron_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, citron_dst,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 std::array{citron_blit}, VK_FILTER_LINEAR);
+            } else {
+                const VkBufferImageCopy citron_to_buf{
+                    .bufferOffset = 0,
+                    .bufferRowLength = 0,
+                    .bufferImageHeight = 0,
+                    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                         .mipLevel = 0,
+                                         .baseArrayLayer = 0,
+                                         .layerCount = 1},
+                    .imageOffset = {.x = 0, .y = 0, .z = 0},
+                    .imageExtent = {.width = citron_dw, .height = citron_dh, .depth = 1},
+                };
+                cmdbuf.CopyImageToBuffer(citron_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         citron_staging, citron_to_buf);
+                const VkMemoryBarrier citron_mem{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, citron_mem);
+                cmdbuf.CopyBufferToImage(citron_staging, citron_dst,
+                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, citron_to_buf);
+            }
+            VkImageMemoryBarrier citron_src_back = citron_src_barrier;
+            citron_src_back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            citron_src_back.dstAccessMask =
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            citron_src_back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            citron_src_back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            VkImageMemoryBarrier citron_dst_back = citron_dst_barrier;
+            citron_dst_back.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            citron_dst_back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            citron_dst_back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            citron_dst_back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, citron_src_back);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, citron_dst_back);
+        });
+    }
+
+    VkImage source_image =
+        (texture_info && !citron_smash_copy) ? texture_info->image : *raw_images[image_index];
+    VkImageView source_image_view = (texture_info && !citron_smash_copy)
+                                        ? texture_info->image_view
+                                        : *raw_image_views[image_index];
+""")
+patch(PRESENT_LAYER_CPP, '#include <variant>\n', '#include <array>\n#include <atomic>\n#include <variant>\n')
 
 # --- Lemon Online + Lemon Cheater: hidden and neutralized -------------------
 remove_menu_item(MENU, "menu_lemon_online")
